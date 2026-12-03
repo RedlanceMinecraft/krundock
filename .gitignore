@@ -1,0 +1,8 @@
+krundock
+out/
+dist/
+build-kernel/
+build-rootfs/
+*.o
+*.dSYM/
+.DS_Store

@@ -1,0 +1,240 @@
+#!/bin/sh
+# krundock immutable guest PID 1 (/sbin/krundock-init).
+# Zero systemd, zero package manager, zero SSH daemon.
+# Runs only: Docker (containerd + dockerd), orb-sockd (io_uring + dax://),
+# guest-ctl (vsock:17441), zram, and cold page-cache reclamation.
+set -u
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root
+
+log() {
+    printf '[krundock-guest] %s\n' "$*"
+}
+
+# 1. Essential virtual filesystems & cgroups v2
+mkdir -p /dev/pts /dev/shm /run /tmp /var/run /var/log /var/lib/docker /run/orb-dax
+chmod 1777 /tmp /dev/shm
+mount -t devpts -o gid=5,mode=620 devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null || true
+mount -t tmpfs -o mode=0755 tmpfs /var/log 2>/dev/null || true
+mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true
+mount -t bpf none /sys/fs/bpf 2>/dev/null || true
+hostname krundock
+
+# 2. Parse kernel cmdline krundock.* parameters
+PORTS=""
+HOST_MOUNTS=""
+DATA_DEV=""
+ZRAM_PCT="50"
+POLLER="io_uring"
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        krundock.ports=*)   PORTS="${arg#krundock.ports=}" ;;
+        krundock.mounts=*)  HOST_MOUNTS="${arg#krundock.mounts=}" ;;
+        krundock.zram=*)    ZRAM_PCT="${arg#krundock.zram=}" ;;
+        krundock.poller=*)  POLLER="${arg#krundock.poller=}" ;;
+    esac
+done
+
+# 3. Sysctl tuning for high-concurrency servers (10k+ connections/min, Netty, io_uring)
+sysctl -w \
+    fs.file-max=2097152 \
+    fs.inotify.max_user_watches=524288 \
+    fs.inotify.max_user_instances=8192 \
+    net.core.somaxconn=65535 \
+    net.core.netdev_max_backlog=16384 \
+    net.ipv4.ip_forward=1 \
+    net.ipv4.tcp_max_syn_backlog=16384 \
+    net.ipv4.tcp_tw_reuse=1 \
+    net.ipv4.ip_local_port_range="10240 65535" \
+    net.ipv4.tcp_congestion_control=bbr \
+    net.core.default_qdisc=fq \
+    vm.swappiness=80 \
+    vm.vfs_cache_pressure=150 \
+    vm.watermark_scale_factor=200 \
+    vm.overcommit_memory=1 \
+    >/dev/null 2>&1 || true
+
+# 4. Network: static gvproxy subnet (instant, zero DHCP wait)
+ip link set lo up
+if ip link show eth0 >/dev/null 2>&1; then
+    ip addr add 192.168.127.2/24 dev eth0 2>/dev/null || true
+    ip link set eth0 mtu 1500 up
+    ip route replace default via 192.168.127.1 dev eth0
+    printf 'nameserver 192.168.127.1\n' > /etc/resolv.conf
+fi
+
+# 5. zram compressed swap (zstd) for cold container anonymous pages
+if [ -b /dev/zram0 ] && [ "$ZRAM_PCT" != "0" ]; then
+    TOTAL_KB=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
+    ZRAM_KB=$((TOTAL_KB * ZRAM_PCT / 100))
+    echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    echo "${ZRAM_KB}K" > /sys/block/zram0/disksize 2>/dev/null || true
+    if mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null; then
+        log "zram0 enabled: $((ZRAM_KB / 1024)) MiB (zstd)"
+    fi
+fi
+
+# 6. Mount virtio-fs DAX window for orb-sockd (mandatory warning if DAX unavailable)
+if mount -t virtiofs -o dax orb-dax /run/orb-dax 2>/dev/null; then
+    log "DAX active: mounted virtiofs 'orb-dax' at /run/orb-dax with -o dax"
+else
+    log "WARNING: mount -t virtiofs -o dax orb-dax failed! Falling back to non-DAX virtiofs (SLOWER!)"
+    mount -t virtiofs orb-dax /run/orb-dax 2>/dev/null || \
+        log "ERROR: failed to mount orb-dax virtiofs at all!"
+fi
+
+# 7. Mount optional host bind directories (krundock.mounts=tag1:/path1,tag2:/path2)
+if [ -n "$HOST_MOUNTS" ]; then
+    OLD_IFS="$IFS"
+    IFS=","
+    for entry in $HOST_MOUNTS; do
+        tag="${entry%%:*}"
+        dst="${entry#*:}"
+        if [ -n "$tag" ] && [ -n "$dst" ]; then
+            mkdir -p "$dst"
+            if mount -t virtiofs "$tag" "$dst" 2>/dev/null; then
+                log "mounted host virtiofs '$tag' -> $dst"
+            else
+                log "WARNING: failed to mount host virtiofs '$tag' -> $dst"
+            fi
+        fi
+    done
+    IFS="$OLD_IFS"
+fi
+
+# 8. Locate & mount mutable Docker data disk (/var/lib/docker)
+ROOT_DEV="$(cat /run/krundock-rootdev 2>/dev/null || echo /dev/vda)"
+for dev in /dev/vda /dev/vdb /dev/vdc; do
+    [ -b "$dev" ] || continue
+    [ "$dev" = "$ROOT_DEV" ] && continue
+    DATA_DEV="$dev"
+    break
+done
+
+if [ -n "$DATA_DEV" ]; then
+    if ! mount -t ext4 -o noatime,nodiratime "$DATA_DEV" /var/lib/docker 2>/dev/null; then
+        log "formatting fresh ext4 Docker data disk on $DATA_DEV..."
+        mkfs.ext4 -q -F -m 0 -L krundock-data "$DATA_DEV"
+        mount -t ext4 -o noatime,nodiratime "$DATA_DEV" /var/lib/docker
+    else
+        # Auto-grow filesystem online if host resized docker-data.raw
+        resize2fs "$DATA_DEV" >/dev/null 2>&1 || true
+    fi
+    log "mounted Docker data disk $DATA_DEV -> /var/lib/docker"
+else
+    log "WARNING: no persistent data disk found; using volatile tmpfs for /var/lib/docker"
+fi
+
+# 9. Raise NOFILE limits for Docker & orb-sockd
+ulimit -n 1048576 2>/dev/null || ulimit -n 131072 2>/dev/null || true
+
+# 10. Start guest-ctl (vsock:17441) for ping / exec / reclaim / graceful stop
+/sbin/guest-ctl >/var/log/guest-ctl.log 2>&1 &
+CTL_PID=$!
+
+# 11. Start containerd + dockerd (with io_uring-enabled seccomp profile!)
+mkdir -p /etc/docker /run/containerd
+containerd >/var/log/containerd.log 2>&1 &
+CONTAINERD_PID=$!
+
+# Wait briefly for containerd socket
+for _ in $(seq 1 50); do
+    [ -S /run/containerd/containerd.sock ] && break
+    sleep 0.05
+done
+
+dockerd \
+    --config-file=/etc/docker/daemon.json \
+    --containerd=/run/containerd/containerd.sock \
+    >/var/log/dockerd.log 2>&1 &
+DOCKERD_PID=$!
+
+# Wait for /var/run/docker.sock
+for _ in $(seq 1 100); do
+    [ -S /var/run/docker.sock ] && break
+    sleep 0.05
+done
+
+if [ -S /var/run/docker.sock ]; then
+    log "dockerd ready (/var/run/docker.sock)"
+else
+    log "ERROR: dockerd did not create /var/run/docker.sock in time (see /var/log/dockerd.log)"
+fi
+
+# 12. Start orb-sockd with io_uring over dax:// + vsock doorbell
+#     Exports Docker API socket + any requested TCP ports from krundock.ports=
+SOCKD_ARGS="--poller ${POLLER} -L dax:///run/orb-dax/mux.shm@vsock://any:17440 -r export:docker->unix:///var/run/docker.sock"
+if [ -n "$PORTS" ]; then
+    OLD_IFS="$IFS"
+    IFS=","
+    for p in $PORTS; do
+        [ -n "$p" ] || continue
+        SOCKD_ARGS="${SOCKD_ARGS} -r export:p${p}->tcp://127.0.0.1:${p}"
+    done
+    IFS="$OLD_IFS"
+fi
+
+# shellcheck disable=SC2086
+orb-sockd $SOCKD_ARGS >/var/log/orb-sockd.log 2>&1 &
+SOCKD_PID=$!
+sleep 0.1
+log "orb-sockd started (pid=$SOCKD_PID, poller=$POLLER):"
+cat /var/log/orb-sockd.log || true
+
+# 13. Cold page-cache reclaimer (keeps host phys_footprint tight via virtio-balloon MODE_REPLACE)
+(
+    while true; do
+        sleep 30
+        CACHED_KB=$(awk '/^(Cached|Buffers):/ {s+=$2} END {print s+0}' /proc/meminfo)
+        # Reclaim cold page cache when >= 192 MiB cached so libkrun returns RAM to macOS
+        if [ "$CACHED_KB" -ge 196608 ]; then
+            echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
+            echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
+        fi
+    done
+) &
+RECLAIM_PID=$!
+
+# 14. Graceful shutdown handler (triggered by guest-ctl STOP -> SIGUSR1 or SIGTERM)
+SHUTTING_DOWN=0
+shutdown_vm() {
+    [ "$SHUTTING_DOWN" -eq 1 ] && return
+    SHUTTING_DOWN=1
+    log "graceful shutdown requested..."
+    kill "$RECLAIM_PID" "$SOCKD_PID" 2>/dev/null || true
+    if kill -0 "$DOCKERD_PID" 2>/dev/null; then
+        log "stopping dockerd (waiting up to 20s for containers)..."
+        kill -TERM "$DOCKERD_PID" 2>/dev/null || true
+        for _ in $(seq 1 200); do
+            kill -0 "$DOCKERD_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+    fi
+    kill -TERM "$CONTAINERD_PID" "$CTL_PID" 2>/dev/null || true
+    sleep 0.2
+    sync
+    umount /var/lib/docker 2>/dev/null || true
+    umount /run/orb-dax 2>/dev/null || true
+    sync
+    log "poweroff"
+    poweroff -f
+}
+
+trap shutdown_vm USR1 TERM INT
+
+log "READY (kernel=$(uname -r), dockerd=$DOCKERD_PID, orb-sockd=$SOCKD_PID)"
+
+# 15. Reap zombies and supervise critical daemons until shutdown
+while [ "$SHUTTING_DOWN" -eq 0 ]; do
+    sleep 1 &
+    wait $! 2>/dev/null || true
+
+    if [ "$SHUTTING_DOWN" -eq 0 ] && ! kill -0 "$SOCKD_PID" 2>/dev/null; then
+        log "orb-sockd exited unexpectedly; restarting..."
+        # shellcheck disable=SC2086
+        orb-sockd $SOCKD_ARGS >/var/log/orb-sockd.log 2>&1 &
+        SOCKD_PID=$!
+    fi
+done

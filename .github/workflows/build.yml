@@ -1,0 +1,121 @@
+name: Build & Release krundock
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: "Linux kernel version (empty = latest stable from kernel.org)"
+        required: false
+        default: ""
+      macos_runner:
+        description: "macOS runner for host binary"
+        required: false
+        default: "self-hosted"
+        type: choice
+        options:
+          - self-hosted
+          - macos-15
+
+permissions:
+  contents: write
+
+jobs:
+  build-vm-image:
+    name: Build Linux 7.x Kernel & Immutable Rootfs (arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            zstd squashfs-tools musl-tools cpio curl python3 git file
+
+      - name: Build minimal Linux arm64 kernel (Image.zst)
+        env:
+          KERNEL_VERSION: ${{ inputs.kernel_version }}
+        run: |
+          chmod +x kernel/build-kernel.sh rootfs/build-rootfs.sh rootfs/initramfs-init rootfs/guest-init
+          ./kernel/build-kernel.sh "$PWD/dist/vm"
+
+      - name: Build immutable rootfs.squashfs & initramfs.cpio.zst
+        run: |
+          sudo ./rootfs/build-rootfs.sh "$PWD/dist/vm"
+          sudo chown -R "$(id -u):$(id -g)" "$PWD/dist/vm"
+          ls -lh "$PWD/dist/vm"
+
+      - name: Upload VM image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: krundock-vm-arm64
+          path: |
+            dist/vm/Image.zst
+            dist/vm/initramfs.cpio.zst
+            dist/vm/rootfs.squashfs
+            dist/vm/kernel.version
+            dist/vm/docker.version
+
+  build-macos:
+    name: Build macOS Host Binary (arm64)
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || (inputs.macos_runner == 'macos-15' && 'macos-15' || fromJSON('["self-hosted", "macOS", "ARM64"]')) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate or install libkrun
+        id: libkrun
+        run: |
+          for d in /opt/homebrew/opt/libkrun/lib /opt/homebrew/lib; do
+            if [ -f "$d/libkrun.dylib" ] || [ -f "$d/libkrun.1.dylib" ]; then
+              echo "dir=$d" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          brew install slp/krun/libkrun
+          echo "dir=/opt/homebrew/opt/libkrun/lib" >> "$GITHUB_OUTPUT"
+
+      - name: Build & sign krundock
+        run: |
+          make LIBKRUN_LIB="${{ steps.libkrun.outputs.dir }}"
+          ./krundock --help
+          otool -L ./krundock
+
+      - name: Upload macOS host artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: krundock-macos-arm64
+          path: |
+            krundock
+            host/krundock.entitlements
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-vm-image, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Package release tarballs
+        run: |
+          mkdir -p release
+          tar -czf release/krundock-vm-arm64.tar.gz -C artifacts/krundock-vm-arm64 .
+          tar -czf release/krundock-macos-arm64.tar.gz -C artifacts/krundock-macos-arm64 .
+          (cd release && sha256sum *.tar.gz > SHA256SUMS)
+          ls -lh release/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/krundock-vm-arm64.tar.gz
+            release/krundock-macos-arm64.tar.gz
+            release/SHA256SUMS
+          generate_release_notes: true

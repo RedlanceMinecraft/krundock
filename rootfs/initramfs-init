@@ -1,0 +1,48 @@
+#!/bin/sh
+# Minimal initramfs PID 1 for krundock.
+# Finds the read-only squashfs root block device (magic "hsqs"), overlays a
+# volatile tmpfs on top so the immutable rootfs never accumulates state, and
+# switch_roots into /sbin/krundock-init.
+set -eu
+
+export PATH=/bin:/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+ROOT_DEV=""
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    for dev in /dev/vda /dev/vdb /dev/vdc; do
+        [ -b "$dev" ] || continue
+        magic=$(dd if="$dev" bs=4 count=1 2>/dev/null || true)
+        if [ "$magic" = "hsqs" ]; then
+            ROOT_DEV="$dev"
+            break
+        fi
+    done
+    [ -n "$ROOT_DEV" ] && break
+    sleep 0.05
+done
+
+if [ -z "$ROOT_DEV" ]; then
+    echo "krundock-initramfs: FATAL: could not find squashfs root device" >&2
+    ls -la /dev/vd* >&2 || true
+    exec /bin/sh
+fi
+
+mkdir -p /mnt/ro /mnt/rw /newroot
+mount -t squashfs -o ro "$ROOT_DEV" /mnt/ro
+mount -t tmpfs -o mode=0755,size=256M tmpfs /mnt/rw
+mkdir -p /mnt/rw/upper /mnt/rw/work
+mount -t overlay -o "lowerdir=/mnt/ro,upperdir=/mnt/rw/upper,workdir=/mnt/rw/work" overlay /newroot
+
+# Pass discovered root device path so guest-init knows which /dev/vd* is data disk
+mkdir -p /newroot/run
+printf '%s\n' "$ROOT_DEV" > /newroot/run/krundock-rootdev
+
+mount --move /proc /newroot/proc
+mount --move /sys /newroot/sys
+mount --move /dev /newroot/dev
+
+exec switch_root /newroot /sbin/krundock-init
