@@ -43,6 +43,8 @@
 #define KRUN_KERNEL_FORMAT_RAW 0
 #define KRUN_KERNEL_FORMAT_PE_GZ 2
 #define KRUN_FREE_PAGE_REPORTING_MODE_REPLACE 1
+#define KRUN_FS_SEMANTICS_LINUX_COMPLETE 0
+#define KRUN_FS_SEMANTICS_LINUX_SIMPLIFIED 1
 
 #define NET_FLAG_VFKIT (1U << 0)
 #define NET_FEATURE_CSUM (1U << 0)
@@ -67,6 +69,8 @@ extern int32_t krun_add_disk3(uint32_t ctx_id, const char *block_id, const char 
                               uint32_t sync_mode);
 extern int32_t krun_add_virtiofs3(uint32_t ctx_id, const char *c_tag, const char *c_path,
                                   uint64_t shm_size, bool read_only);
+extern int32_t krun_add_virtiofs4(uint32_t ctx_id, const char *c_tag, const char *c_path,
+                                  uint64_t shm_size, bool read_only, uint32_t semantics);
 extern int32_t krun_add_vsock_port2(uint32_t ctx_id, uint32_t port, const char *c_filepath,
                                     bool listen);
 extern int32_t krun_add_net_unixstream(uint32_t ctx_id, const char *c_path, int fd,
@@ -633,8 +637,15 @@ static int run_vm_process(const cfg_t *c, const char *kernel_path, const char *i
     for (int i = 0; i < c->n_mounts; i++) {
         char tag[16];
         snprintf(tag, sizeof(tag), "m%d", i);
-        if (krun_add_virtiofs3(ctx, tag, c->mounts[i].host_path, 0, false) < 0) {
-            fprintf(stderr, "krundock-vm: krun_add_virtiofs3(%s -> %s) failed\n",
+        /*
+         * Use LinuxSimplified (fakeowner) semantics for macOS host directory mounts:
+         * reports caller's guest uid/gid (with attr_timeout=0), matching Docker Desktop
+         * so non-root containers (e.g. uid=988 Pelican, uid=1000 node) can read 0600
+         * and write 0755 host files owned by macOS uid=501.
+         */
+        if (krun_add_virtiofs4(ctx, tag, c->mounts[i].host_path, 0, false,
+                               KRUN_FS_SEMANTICS_LINUX_SIMPLIFIED) < 0) {
+            fprintf(stderr, "krundock-vm: krun_add_virtiofs4(%s -> %s) failed\n",
                     tag, c->mounts[i].host_path);
             return 1;
         }
