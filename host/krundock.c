@@ -39,7 +39,8 @@
 #define KRUN_LOG_OPTION_NO_ENV 1
 #define KRUN_DISK_FORMAT_RAW 0
 #define KRUN_SYNC_RELAXED 1
-#define KRUN_KERNEL_FORMAT_IMAGE_ZSTD 5
+#define KRUN_KERNEL_FORMAT_RAW 0
+#define KRUN_KERNEL_FORMAT_PE_GZ 2
 #define KRUN_FREE_PAGE_REPORTING_MODE_REPLACE 1
 
 #define NET_FLAG_VFKIT (1U << 0)
@@ -67,8 +68,8 @@ extern int32_t krun_add_virtiofs3(uint32_t ctx_id, const char *c_tag, const char
                                   uint64_t shm_size, bool read_only);
 extern int32_t krun_add_vsock_port2(uint32_t ctx_id, uint32_t port, const char *c_filepath,
                                     bool listen);
-extern int32_t krun_add_net_unixgram(uint32_t ctx_id, const char *c_path, int fd,
-                                     uint8_t *const c_mac, uint32_t features, uint32_t flags);
+extern int32_t krun_add_net_unixstream(uint32_t ctx_id, const char *c_path, int fd,
+                                       uint8_t *const c_mac, uint32_t features, uint32_t flags);
 extern int32_t krun_set_console_output(uint32_t ctx_id, const char *c_filepath);
 extern int32_t krun_start_enter(uint32_t ctx_id);
 
@@ -398,7 +399,12 @@ static int run_vm_process(const cfg_t *c, const char *kernel_path, const char *i
         }
     }
 
-    if (krun_set_kernel(ctx, kernel_path, KRUN_KERNEL_FORMAT_IMAGE_ZSTD, initrd_path, cmdline) < 0) {
+    uint32_t kfmt = KRUN_KERNEL_FORMAT_RAW;
+    size_t klen = strlen(kernel_path);
+    if (klen > 3 && strcmp(kernel_path + klen - 3, ".gz") == 0) {
+        kfmt = KRUN_KERNEL_FORMAT_PE_GZ;
+    }
+    if (krun_set_kernel(ctx, kernel_path, kfmt, initrd_path, cmdline) < 0) {
         fprintf(stderr, "krundock-vm: krun_set_kernel failed\n");
         return 1;
     }
@@ -442,8 +448,8 @@ static int run_vm_process(const cfg_t *c, const char *kernel_path, const char *i
 
     if (!c->no_net) {
         uint8_t mac[6] = {0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee};
-        if (krun_add_net_unixgram(ctx, gv_vfkit, -1, mac, COMPAT_NET_FEATURES, NET_FLAG_VFKIT) < 0) {
-            fprintf(stderr, "krundock-vm: krun_add_net_unixgram failed\n");
+        if (krun_add_net_unixstream(ctx, gv_vfkit, -1, mac, COMPAT_NET_FEATURES, 0) < 0) {
+            fprintf(stderr, "krundock-vm: krun_add_net_unixstream failed\n");
             return 1;
         }
     }
@@ -474,12 +480,13 @@ static pid_t spawn_gvproxy(const char *gvproxy_bin, const char *gv_ctl,
             if (devnull > 2) close(devnull);
         }
         char ctl_uri[PATH_MAX + 16];
-        char vfkit_uri[PATH_MAX + 16];
+        char qemu_uri[PATH_MAX + 16];
         snprintf(ctl_uri, sizeof(ctl_uri), "unix://%s", gv_ctl);
-        snprintf(vfkit_uri, sizeof(vfkit_uri), "unixgram://%s", gv_vfkit);
+        snprintf(qemu_uri, sizeof(qemu_uri), "unix://%s", gv_vfkit);
         execl(gvproxy_bin, "gvproxy",
               "-listen", ctl_uri,
-              "-listen-vfkit", vfkit_uri,
+              "-listen-qemu", qemu_uri,
+              "-ssh-port", "-1",
               "-log-file", gv_log,
               (char *)NULL);
         _exit(127);
@@ -534,6 +541,51 @@ static pid_t spawn_host_sockd(const cfg_t *c, const char *sockd_bin,
     return pid;
 }
 
+static bool resolve_kernel_path(const cfg_t *c, char *out, size_t out_sz) {
+    char cand[PATH_MAX];
+    snprintf(cand, sizeof(cand), "%s/Image", c->image_dir);
+    if (file_exists(cand)) {
+        snprintf(out, out_sz, "%s", cand);
+        return true;
+    }
+    snprintf(cand, sizeof(cand), "%s/Image.gz", c->image_dir);
+    if (file_exists(cand)) {
+        snprintf(out, out_sz, "%s", cand);
+        return true;
+    }
+    snprintf(cand, sizeof(cand), "%s/Image.zst", c->image_dir);
+    if (file_exists(cand)) {
+        char cached[PATH_MAX];
+        snprintf(cached, sizeof(cached), "%s/Image", c->state_dir);
+        struct stat st_zst, st_raw;
+        bool need_unpack = true;
+        if (stat(cand, &st_zst) == 0 && stat(cached, &st_raw) == 0 &&
+            st_raw.st_size > 0 && st_raw.st_mtime >= st_zst.st_mtime) {
+            need_unpack = false;
+        }
+        if (need_unpack) {
+            char zstd_bin[PATH_MAX];
+            if (!find_binary(NULL, "zstd", zstd_bin, sizeof(zstd_bin))) {
+                fprintf(stderr, "krundock: found Image.zst but 'zstd' is not installed\n");
+                return false;
+            }
+            pid_t p = fork();
+            if (p == 0) {
+                execl(zstd_bin, "zstd", "-d", "-q", "-f", "-o", cached, cand, (char *)NULL);
+                _exit(127);
+            }
+            int st = 0;
+            if (p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+                fprintf(stderr, "krundock: failed to decompress %s\n", cand);
+                return false;
+            }
+        }
+        snprintf(out, out_sz, "%s", cached);
+        return true;
+    }
+    return false;
+}
+
 static int run_supervisor(const cfg_t *c, int notify_fd) {
     uint64_t t0 = now_ms();
 
@@ -544,7 +596,15 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
     char console_log[PATH_MAX], krun_log[PATH_MAX], gv_log[PATH_MAX], sockd_log[PATH_MAX];
     char sup_pidf[PATH_MAX], vm_pidf[PATH_MAX], sockd_pidf[PATH_MAX], gv_pidf[PATH_MAX];
 
-    snprintf(kernel_path, sizeof(kernel_path), "%s/Image.zst", c->image_dir);
+    if (!resolve_kernel_path(c, kernel_path, sizeof(kernel_path))) {
+        if (notify_fd >= 0) {
+            const char *err = "ERR failed to locate/decompress kernel Image\n";
+            ssize_t _w = write(notify_fd, err, strlen(err));
+            (void)_w;
+            close(notify_fd);
+        }
+        return 1;
+    }
     snprintf(initrd_path, sizeof(initrd_path), "%s/initramfs.cpio.zst", c->image_dir);
     snprintf(rootfs_path, sizeof(rootfs_path), "%s/rootfs.squashfs", c->image_dir);
     snprintf(data_path, sizeof(data_path), "%s/docker-data.raw", c->state_dir);
@@ -571,11 +631,12 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
 
     write_pidfile(sup_pidf, getpid());
 
-    /* Clean stale runtime sockets & old DAX file */
+    /* Clean stale runtime sockets, old DAX file, and previous console log */
     unlink(vsock_mux);
     unlink(vsock_ctl);
     unlink(docker_sock);
     unlink(dax_shm);
+    unlink(console_log);
 
     pid_t gv_pid = -1;
     if (!c->no_net) {
@@ -619,9 +680,9 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
     }
     write_pidfile(vm_pidf, vm_pid);
 
-    /* Wait for guest-ctl PONG AND guest orb-sockd DAX file (mux.shm) */
+    /* Wait for guest-ctl PONG (guest orb-sockd creates mux.shm on host connect) */
     bool ready = false;
-    for (int i = 0; i < 300; i++) {
+    for (int i = 0; i < 600; i++) {
         if (waitpid(vm_pid, NULL, WNOHANG) == vm_pid) {
             vm_pid = -1;
             break;
@@ -629,8 +690,7 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
         char resp[64] = {0};
         if (file_exists(vsock_ctl) &&
             ctl_request(vsock_ctl, "PING\n", resp, sizeof(resp), 500, false) > 0 &&
-            strncmp(resp, "PONG", 4) == 0 &&
-            file_exists(dax_shm)) {
+            strncmp(resp, "PONG", 4) == 0) {
             ready = true;
             break;
         }
@@ -649,13 +709,13 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
         return 1;
     }
 
-    /* Launch host orb-sockd over dax:// */
+    /* Launch host orb-sockd over dax:// and wait until BOTH docker.sock AND dax/mux.shm are live */
     pid_t sockd_pid = spawn_host_sockd(c, c->sockd_bin, dax_shm, vsock_mux, docker_sock, sockd_log);
     if (sockd_pid > 0) {
         write_pidfile(sockd_pidf, sockd_pid);
     }
-    for (int i = 0; i < 60; i++) {
-        if (file_exists(docker_sock)) break;
+    for (int i = 0; i < 200; i++) {
+        if (file_exists(docker_sock) && file_exists(dax_shm)) break;
         usleep(50000);
     }
 
@@ -748,18 +808,21 @@ static int cmd_start(cfg_t *c) {
         return 1;
     }
 
-    char kernel_path[PATH_MAX], initrd_path[PATH_MAX], rootfs_path[PATH_MAX];
+    char k_raw[PATH_MAX], k_gz[PATH_MAX], k_zst[PATH_MAX], initrd_path[PATH_MAX], rootfs_path[PATH_MAX];
     char data_path[PATH_MAX], dax_dir[PATH_MAX];
-    snprintf(kernel_path, sizeof(kernel_path), "%s/Image.zst", c->image_dir);
+    snprintf(k_raw, sizeof(k_raw), "%s/Image", c->image_dir);
+    snprintf(k_gz, sizeof(k_gz), "%s/Image.gz", c->image_dir);
+    snprintf(k_zst, sizeof(k_zst), "%s/Image.zst", c->image_dir);
     snprintf(initrd_path, sizeof(initrd_path), "%s/initramfs.cpio.zst", c->image_dir);
     snprintf(rootfs_path, sizeof(rootfs_path), "%s/rootfs.squashfs", c->image_dir);
     snprintf(data_path, sizeof(data_path), "%s/docker-data.raw", c->state_dir);
     snprintf(dax_dir, sizeof(dax_dir), "%s/dax", c->state_dir);
 
-    if (!file_exists(kernel_path) || !file_exists(initrd_path) || !file_exists(rootfs_path)) {
+    if ((!file_exists(k_raw) && !file_exists(k_gz) && !file_exists(k_zst)) ||
+        !file_exists(initrd_path) || !file_exists(rootfs_path)) {
         fprintf(stderr,
                 "krundock: missing VM image files in %s\n"
-                "  expected: Image.zst, initramfs.cpio.zst, rootfs.squashfs\n",
+                "  expected: Image|Image.gz|Image.zst, initramfs.cpio.zst, rootfs.squashfs\n",
                 c->image_dir);
         return 1;
     }

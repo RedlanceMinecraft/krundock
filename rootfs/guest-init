@@ -130,11 +130,7 @@ fi
 # 9. Raise NOFILE limits for Docker & orb-sockd
 ulimit -n 1048576 2>/dev/null || ulimit -n 131072 2>/dev/null || true
 
-# 10. Start guest-ctl (vsock:17441) for ping / exec / reclaim / graceful stop
-/sbin/guest-ctl >/var/log/guest-ctl.log 2>&1 &
-CTL_PID=$!
-
-# 11. Start containerd + dockerd (with io_uring-enabled seccomp profile!)
+# 10. Start containerd + dockerd (with io_uring-enabled seccomp profile!)
 mkdir -p /etc/docker /run/containerd
 containerd >/var/log/containerd.log 2>&1 &
 CONTAINERD_PID=$!
@@ -163,7 +159,7 @@ else
     log "ERROR: dockerd did not create /var/run/docker.sock in time (see /var/log/dockerd.log)"
 fi
 
-# 12. Start orb-sockd with io_uring over dax:// + vsock doorbell
+# 11. Start orb-sockd with io_uring over dax:// + vsock doorbell
 #     Exports Docker API socket + any requested TCP ports from krundock.ports=
 SOCKD_ARGS="--poller ${POLLER} -L dax:///run/orb-dax/mux.shm@vsock://any:17440 -r export:docker->unix:///var/run/docker.sock"
 if [ -n "$PORTS" ]; then
@@ -183,7 +179,7 @@ sleep 0.1
 log "orb-sockd started (pid=$SOCKD_PID, poller=$POLLER):"
 cat /var/log/orb-sockd.log || true
 
-# 13. Cold page-cache reclaimer (keeps host phys_footprint tight via virtio-balloon MODE_REPLACE)
+# 12. Cold page-cache reclaimer (keeps host phys_footprint tight via virtio-balloon MODE_REPLACE)
 (
     while true; do
         sleep 30
@@ -197,8 +193,9 @@ cat /var/log/orb-sockd.log || true
 ) &
 RECLAIM_PID=$!
 
-# 14. Graceful shutdown handler (triggered by guest-ctl STOP -> SIGUSR1 or SIGTERM)
+# 13. Install graceful shutdown trap BEFORE starting guest-ctl (guarantees zero start/stop race)
 SHUTTING_DOWN=0
+CTL_PID=""
 shutdown_vm() {
     [ "$SHUTTING_DOWN" -eq 1 ] && return
     SHUTTING_DOWN=1
@@ -212,7 +209,7 @@ shutdown_vm() {
             sleep 0.1
         done
     fi
-    kill -TERM "$CONTAINERD_PID" "$CTL_PID" 2>/dev/null || true
+    kill -TERM "$CONTAINERD_PID" $CTL_PID 2>/dev/null || true
     sleep 0.2
     sync
     umount /var/lib/docker 2>/dev/null || true
@@ -223,6 +220,10 @@ shutdown_vm() {
 }
 
 trap shutdown_vm USR1 TERM INT
+
+# 14. Start guest-ctl (vsock:17441) ONLY once dockerd + orb-sockd + shutdown trap are ready
+/sbin/guest-ctl >/var/log/guest-ctl.log 2>&1 &
+CTL_PID=$!
 
 log "READY (kernel=$(uname -r), dockerd=$DOCKERD_PID, orb-sockd=$SOCKD_PID)"
 
