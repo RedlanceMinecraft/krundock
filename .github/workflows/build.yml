@@ -37,7 +37,18 @@ jobs:
             build-essential bc bison flex libssl-dev libelf-dev \
             zstd squashfs-tools musl-tools cpio curl python3 git file
 
+      - name: Restore cached Linux arm64 kernel (Image.zst)
+        id: kernel-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            dist/vm/Image.zst
+            dist/vm/kernel.version
+            dist/vm/kernel.config
+          key: krundock-kernel-arm64-${{ inputs.kernel_version || '7.3-latest' }}-${{ hashFiles('kernel/build-kernel.sh') }}
+
       - name: Build minimal Linux arm64 kernel (Image.zst)
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
         env:
           KERNEL_VERSION: ${{ inputs.kernel_version }}
         run: |
@@ -46,6 +57,7 @@ jobs:
 
       - name: Build immutable rootfs.squashfs & initramfs.cpio.zst
         run: |
+          chmod +x rootfs/build-rootfs.sh rootfs/initramfs-init rootfs/guest-init
           sudo ./rootfs/build-rootfs.sh "$PWD/dist/vm"
           sudo chown -R "$(id -u):$(id -g)" "$PWD/dist/vm"
           ls -lh "$PWD/dist/vm"

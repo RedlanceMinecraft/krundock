@@ -1,7 +1,7 @@
 CC ?= cc
 LIBKRUN_LIB ?= /opt/homebrew/opt/libkrun/lib
-CFLAGS := -std=c11 -O3 -Wall -Wextra -Werror -D_DARWIN_C_SOURCE
-LDFLAGS := -L$(LIBKRUN_LIB) -lkrun \
+CFLAGS := -std=c11 -O3 -Wall -Wextra -Werror -pthread -D_DARWIN_C_SOURCE
+LDFLAGS := -pthread -L$(LIBKRUN_LIB) -lkrun \
            -Wl,-rpath,@executable_path/../lib \
            -Wl,-rpath,/opt/homebrew/opt/libkrun/lib \
            -Wl,-rpath,/opt/homebrew/lib

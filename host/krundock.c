@@ -19,6 +19,7 @@
 #include <libproc.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -73,11 +74,17 @@ extern int32_t krun_add_net_unixstream(uint32_t ctx_id, const char *c_path, int 
 extern int32_t krun_set_console_output(uint32_t ctx_id, const char *c_filepath);
 extern int32_t krun_start_enter(uint32_t ctx_id);
 
-#define MAX_PORTS 128
+#define MAX_PORTS 256
 #define MAX_MOUNTS 32
 #define VSOCK_MUX_PORT 17440
 #define VSOCK_CTL_PORT 17441
 #define DAX_SHM_SIZE (64ULL * 1024ULL * 1024ULL)
+
+typedef struct {
+    char ip[64];
+    int port;
+    bool is_udp;
+} port_spec_t;
 
 typedef struct {
     char host_path[PATH_MAX];
@@ -92,6 +99,7 @@ typedef struct {
     bool foreground;
     bool no_net;
     bool no_home;
+    bool no_port_sync;
     bool docker_symlink;
     char poller[32];
     char config_path[PATH_MAX];
@@ -100,13 +108,27 @@ typedef struct {
     char run_dir[PATH_MAX];
     char gvproxy_bin[PATH_MAX];
     char sockd_bin[PATH_MAX];
-    int ports[MAX_PORTS];
+    port_spec_t ports[MAX_PORTS];
     int n_ports;
     mount_spec_t mounts[MAX_MOUNTS];
     int n_mounts;
 } cfg_t;
 
 static volatile sig_atomic_t g_stop_requested = 0;
+static volatile sig_atomic_t g_sockd_restarted = 0;
+
+static void raise_nofile_limit(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+    static const rlim_t targets[] = {131072, 65536, 32768, 16384, 10240};
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        rlim_t t = targets[i];
+        if (rl.rlim_max != RLIM_INFINITY && t > rl.rlim_max) t = rl.rlim_max;
+        if (t <= rl.rlim_cur) return;
+        struct rlimit nr = {.rlim_cur = t, .rlim_max = rl.rlim_max};
+        if (setrlimit(RLIMIT_NOFILE, &nr) == 0) return;
+    }
+}
 
 static void on_signal(int sig) {
     (void)sig;
@@ -208,13 +230,42 @@ static bool find_binary(const char *explicit_path, const char *name, char *out, 
     return false;
 }
 
-static bool add_port(cfg_t *c, int port) {
+static bool add_port_spec(cfg_t *c, const char *spec) {
+    if (!spec || !spec[0]) return false;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", spec);
+
+    bool is_udp = false;
+    char *slash = strchr(buf, '/');
+    if (slash) {
+        *slash = '\0';
+        if (strcmp(slash + 1, "udp") == 0) is_udp = true;
+        else if (strcmp(slash + 1, "tcp") != 0) return false;
+    }
+
+    const char *ip = "0.0.0.0";
+    const char *port_s = buf;
+    char *colon = strrchr(buf, ':');
+    if (colon) {
+        *colon = '\0';
+        if (buf[0]) ip = buf;
+        port_s = colon + 1;
+    }
+
+    int port = atoi(port_s);
     if (port <= 0 || port > 65535) return false;
+
     for (int i = 0; i < c->n_ports; i++) {
-        if (c->ports[i] == port) return true;
+        if (c->ports[i].port == port && c->ports[i].is_udp == is_udp &&
+            strcmp(c->ports[i].ip, ip) == 0) {
+            return true;
+        }
     }
     if (c->n_ports >= MAX_PORTS) return false;
-    c->ports[c->n_ports++] = port;
+    snprintf(c->ports[c->n_ports].ip, sizeof(c->ports[c->n_ports].ip), "%s", ip);
+    c->ports[c->n_ports].port = port;
+    c->ports[c->n_ports].is_udp = is_udp;
+    c->n_ports++;
     return true;
 }
 
@@ -274,8 +325,10 @@ static void load_config_file(cfg_t *c, const char *path) {
         else if (strcmp(k, "orb_sockd") == 0) snprintf(c->sockd_bin, sizeof(c->sockd_bin), "%s", v);
         else if (strcmp(k, "no_net") == 0) c->no_net = parse_bool_val(v);
         else if (strcmp(k, "no_home") == 0) c->no_home = parse_bool_val(v);
+        else if (strcmp(k, "auto_ports") == 0) c->no_port_sync = !parse_bool_val(v);
+        else if (strcmp(k, "no_port_sync") == 0) c->no_port_sync = parse_bool_val(v);
         else if (strcmp(k, "docker_symlink") == 0) c->docker_symlink = parse_bool_val(v);
-        else if (strcmp(k, "publish") == 0) add_port(c, atoi(v));
+        else if (strcmp(k, "publish") == 0) add_port_spec(c, v);
         else if (strcmp(k, "mount") == 0) add_mount_spec(c, v);
     }
     fclose(f);
@@ -300,15 +353,17 @@ static void ensure_default_config(const cfg_t *c) {
             "disk_size=32\n"
             "zram=50\n"
             "poller=io_uring\n"
+            "# Automatically publish all Docker container TCP & UDP ports via zero-copy dax://\n"
+            "auto_ports=true\n"
             "# Auto-mount $HOME into the VM at the same path (set true to disable)\n"
             "no_home=false\n"
             "# Symlink ~/.docker/run/docker.sock -> krundock docker.sock\n"
             "docker_symlink=false\n"
             "# Extra host directory mounts (repeatable):\n"
             "# mount=/var/lib/pelican:/var/lib/pelican\n"
-            "# Publish TCP ports from VM to host via zero-copy dax:// (repeatable):\n"
+            "# Extra static port forwards (optional, auto_ports handles Docker ports automatically):\n"
             "# publish=25566\n"
-            "# publish=8443\n");
+            "# publish=19132/udp\n");
     fclose(f);
 }
 
@@ -490,19 +545,11 @@ static int run_vm_process(const cfg_t *c, const char *kernel_path, const char *i
                 "krundock-vm: WARNING: loaded libkrun lacks MODE_REPLACE / PTE scrub — RAM footprint will be higher!\n");
     }
 
-    /* Build kernel cmdline */
+    /* Build kernel cmdline (guest orb-sockd uses wildcard tcp:* / udp:* exports) */
     char cmdline[4096];
     int pos = snprintf(cmdline, sizeof(cmdline),
                        "console=hvc0 quiet krundock.zram=%d krundock.poller=%s",
                        c->zram_pct, c->poller);
-
-    if (c->n_ports > 0) {
-        pos += snprintf(cmdline + pos, sizeof(cmdline) - (size_t)pos, " krundock.ports=");
-        for (int i = 0; i < c->n_ports; i++) {
-            pos += snprintf(cmdline + pos, sizeof(cmdline) - (size_t)pos, "%s%d",
-                            (i > 0) ? "," : "", c->ports[i]);
-        }
-    }
 
     if (c->n_mounts > 0) {
         pos += snprintf(cmdline + pos, sizeof(cmdline) - (size_t)pos, " krundock.mounts=");
@@ -609,8 +656,10 @@ static pid_t spawn_gvproxy(const char *gvproxy_bin, const char *gv_ctl,
 
 static pid_t spawn_host_sockd(const cfg_t *c, const char *sockd_bin,
                               const char *dax_shm, const char *vsock_mux,
-                              const char *docker_sock, const char *sockd_log) {
+                              const char *docker_sock, const char *sockd_ctl,
+                              const char *sockd_log) {
     unlink(docker_sock);
+    unlink(sockd_ctl);
     pid_t pid = fork();
     if (pid == 0) {
         int lfd = open(sockd_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -625,24 +674,28 @@ static pid_t spawn_host_sockd(const cfg_t *c, const char *sockd_bin,
             if (devnull > 2) close(devnull);
         }
 
-        char *argv[16 + MAX_PORTS * 2];
+        char *argv[20 + MAX_PORTS * 2];
         int argc = 0;
         char connect_uri[PATH_MAX * 2 + 32];
         char docker_route[PATH_MAX + 32];
-        static char port_routes[MAX_PORTS][64];
+        static char port_routes[MAX_PORTS][128];
 
         snprintf(connect_uri, sizeof(connect_uri), "dax://%s@unix://%s", dax_shm, vsock_mux);
         snprintf(docker_route, sizeof(docker_route), "unix://%s->mux://docker", docker_sock);
 
         argv[argc++] = (char *)sockd_bin;
+        argv[argc++] = "-s";
+        argv[argc++] = (char *)sockd_ctl;
         argv[argc++] = "-C";
         argv[argc++] = connect_uri;
         argv[argc++] = "-r";
         argv[argc++] = docker_route;
 
         for (int i = 0; i < c->n_ports; i++) {
+            const char *proto = c->ports[i].is_udp ? "udp" : "tcp";
             snprintf(port_routes[i], sizeof(port_routes[i]),
-                     "tcp://0.0.0.0:%d->mux://p%d", c->ports[i], c->ports[i]);
+                     "%s://%s:%d->mux://%s:%d",
+                     proto, c->ports[i].ip, c->ports[i].port, proto, c->ports[i].port);
             argv[argc++] = "-r";
             argv[argc++] = port_routes[i];
         }
@@ -652,6 +705,249 @@ static pid_t spawn_host_sockd(const cfg_t *c, const char *sockd_bin,
         _exit(127);
     }
     return pid;
+}
+
+/* ---- Automatic Docker TCP/UDP port sync over orb-sockd control socket ---- */
+
+typedef struct {
+    const cfg_t *cfg;
+    char docker_sock[PATH_MAX];
+    char sockd_ctl[PATH_MAX];
+} port_sync_arg_t;
+
+static int unix_connect_timeout(const char *path, int timeout_ms) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = {.tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof(un));
+    un.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(un.sun_path)) {
+        close(fd);
+        return -1;
+    }
+    snprintf(un.sun_path, sizeof(un.sun_path), "%s", path);
+    if (connect(fd, (struct sockaddr *)&un, sizeof(un)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static char *docker_http_get(const char *docker_sock, const char *path) {
+    int fd = unix_connect_timeout(docker_sock, 3000);
+    if (fd < 0) return NULL;
+    char req[512];
+    int rlen = snprintf(req, sizeof(req),
+                        "GET %s HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n", path);
+    if (write(fd, req, (size_t)rlen) != rlen) {
+        close(fd);
+        return NULL;
+    }
+    size_t cap = 65536, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+    for (;;) {
+        if (len + 4096 >= cap) {
+            if (cap >= 4 * 1024 * 1024) break;
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                close(fd);
+                return NULL;
+            }
+            buf = nb;
+        }
+        ssize_t n = read(fd, buf + len, cap - len - 1);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    close(fd);
+    buf[len] = '\0';
+    char *body = strstr(buf, "\r\n\r\n");
+    if (!body) {
+        free(buf);
+        return NULL;
+    }
+    size_t blen = strlen(body + 4);
+    memmove(buf, body + 4, blen + 1);
+    return buf;
+}
+
+static bool port_in_list(const port_spec_t *list, int n, const port_spec_t *p) {
+    for (int i = 0; i < n; i++) {
+        if (list[i].port == p->port && list[i].is_udp == p->is_udp &&
+            strcmp(list[i].ip, p->ip) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int parse_docker_ports_json(const char *json, port_spec_t *out, int max_out) {
+    int count = 0;
+    const char *p = json;
+    while ((p = strstr(p, "\"Ports\":[")) != NULL) {
+        p += 9;
+        const char *arr_end = strchr(p, ']');
+        if (!arr_end) break;
+        const char *obj = p;
+        while (obj < arr_end) {
+            const char *ob = memchr(obj, '{', (size_t)(arr_end - obj));
+            if (!ob || ob >= arr_end) break;
+            const char *oe = memchr(ob, '}', (size_t)(arr_end - ob));
+            if (!oe || oe >= arr_end) break;
+
+            size_t olen = (size_t)(oe - ob + 1);
+            char tmp[512];
+            if (olen < sizeof(tmp)) {
+                memcpy(tmp, ob, olen);
+                tmp[olen] = '\0';
+
+                const char *pp = strstr(tmp, "\"PublicPort\":");
+                if (pp) {
+                    int pub_port = atoi(pp + 13);
+                    if (pub_port > 0 && pub_port <= 65535) {
+                        port_spec_t ps;
+                        memset(&ps, 0, sizeof(ps));
+                        ps.port = pub_port;
+                        snprintf(ps.ip, sizeof(ps.ip), "0.0.0.0");
+
+                        const char *ipf = strstr(tmp, "\"IP\":\"");
+                        if (ipf) {
+                            ipf += 6;
+                            const char *ipe = strchr(ipf, '"');
+                            if (ipe && ipe > ipf && (size_t)(ipe - ipf) < sizeof(ps.ip)) {
+                                char raw_ip[64];
+                                memcpy(raw_ip, ipf, (size_t)(ipe - ipf));
+                                raw_ip[ipe - ipf] = '\0';
+                                /* Normalize wildcard IPv6 :: -> 0.0.0.0 to avoid duplicate bind */
+                                if (strcmp(raw_ip, "::") == 0 || strcmp(raw_ip, "0.0.0.0") == 0) {
+                                    snprintf(ps.ip, sizeof(ps.ip), "0.0.0.0");
+                                } else if (strcmp(raw_ip, "::1") == 0) {
+                                    snprintf(ps.ip, sizeof(ps.ip), "127.0.0.1");
+                                } else {
+                                    snprintf(ps.ip, sizeof(ps.ip), "%s", raw_ip);
+                                }
+                            }
+                        }
+
+                        const char *tf = strstr(tmp, "\"Type\":\"");
+                        if (tf && strncmp(tf + 8, "udp", 3) == 0) {
+                            ps.is_udp = true;
+                        }
+
+                        if (!port_in_list(out, count, &ps) && count < max_out) {
+                            out[count++] = ps;
+                        }
+                    }
+                }
+            }
+            obj = oe + 1;
+        }
+        p = arr_end + 1;
+    }
+    return count;
+}
+
+static void sync_docker_ports_once(const port_sync_arg_t *arg, port_spec_t *active, int *n_active) {
+    if (g_sockd_restarted) {
+        g_sockd_restarted = 0;
+        *n_active = 0;
+    }
+    char *json = docker_http_get(arg->docker_sock, "/containers/json");
+    if (!json) return;
+
+    port_spec_t want[MAX_PORTS];
+    int n_want = parse_docker_ports_json(json, want, MAX_PORTS);
+    free(json);
+
+    /* Add newly published container ports */
+    for (int i = 0; i < n_want; i++) {
+        if (port_in_list(arg->cfg->ports, arg->cfg->n_ports, &want[i])) continue;
+        if (port_in_list(active, *n_active, &want[i])) continue;
+
+        const char *proto = want[i].is_udp ? "udp" : "tcp";
+        char cmd[256], resp[128] = {0};
+        snprintf(cmd, sizeof(cmd), "add %s://%s:%d->mux://%s:%d\n",
+                 proto, want[i].ip, want[i].port, proto, want[i].port);
+        if (ctl_request(arg->sockd_ctl, cmd, resp, sizeof(resp), 1000, false) > 0 &&
+            strncmp(resp, "ok", 2) == 0) {
+            if (*n_active < MAX_PORTS) active[(*n_active)++] = want[i];
+        }
+    }
+
+    /* Remove ports whose containers stopped */
+    int kept = 0;
+    for (int i = 0; i < *n_active; i++) {
+        if (port_in_list(want, n_want, &active[i])) {
+            active[kept++] = active[i];
+        } else {
+            const char *proto = active[i].is_udp ? "udp" : "tcp";
+            char cmd[256], resp[128] = {0};
+            snprintf(cmd, sizeof(cmd), "del %s://%s:%d\n", proto, active[i].ip, active[i].port);
+            (void)ctl_request(arg->sockd_ctl, cmd, resp, sizeof(resp), 1000, false);
+        }
+    }
+    *n_active = kept;
+}
+
+static void *docker_port_sync_thread(void *p) {
+    port_sync_arg_t *arg = (port_sync_arg_t *)p;
+    port_spec_t active[MAX_PORTS];
+    int n_active = 0;
+    uint64_t last_resync = 0;
+
+    while (!g_stop_requested) {
+        sync_docker_ports_once(arg, active, &n_active);
+        last_resync = now_ms();
+
+        int efd = unix_connect_timeout(arg->docker_sock, 1000);
+        if (efd < 0) {
+            usleep(500000);
+            continue;
+        }
+        const char *ev_req =
+            "GET /events?filters=%7B%22type%22%3A%5B%22container%22%5D%7D HTTP/1.1\r\n"
+            "Host: localhost\r\n\r\n";
+        if (write(efd, ev_req, strlen(ev_req)) != (ssize_t)strlen(ev_req)) {
+            close(efd);
+            usleep(500000);
+            continue;
+        }
+
+        char buf[4096];
+        while (!g_stop_requested) {
+            ssize_t n = read(efd, buf, sizeof(buf) - 1);
+            if (n > 0) {
+                buf[n] = '\0';
+                if (strstr(buf, "\"start\"") || strstr(buf, "\"die\"") ||
+                    strstr(buf, "\"stop\"") || strstr(buf, "\"destroy\"")) {
+                    sync_docker_ports_once(arg, active, &n_active);
+                    last_resync = now_ms();
+                }
+            } else if (n == 0) {
+                break;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                uint64_t t = now_ms();
+                if (g_sockd_restarted || t - last_resync >= 5000ULL) {
+                    sync_docker_ports_once(arg, active, &n_active);
+                    last_resync = t;
+                }
+            } else {
+                break;
+            }
+        }
+        close(efd);
+    }
+    free(arg);
+    return NULL;
 }
 
 static bool resolve_kernel_path(const cfg_t *c, char *out, size_t out_sz) {
@@ -722,7 +1018,7 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
     char kernel_path[PATH_MAX], initrd_path[PATH_MAX], rootfs_path[PATH_MAX];
     char data_path[PATH_MAX], dax_dir[PATH_MAX], dax_shm[PATH_MAX];
     char vsock_mux[PATH_MAX], vsock_ctl[PATH_MAX], gv_ctl[PATH_MAX], gv_vfkit[PATH_MAX];
-    char docker_sock[PATH_MAX], docker_link[PATH_MAX];
+    char docker_sock[PATH_MAX], docker_link[PATH_MAX], sockd_ctl[PATH_MAX];
     char console_log[PATH_MAX], krun_log[PATH_MAX], gv_log[PATH_MAX], sockd_log[PATH_MAX];
     char sup_pidf[PATH_MAX], vm_pidf[PATH_MAX], sockd_pidf[PATH_MAX], gv_pidf[PATH_MAX];
 
@@ -746,6 +1042,7 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
     snprintf(gv_vfkit, sizeof(gv_vfkit), "%s/gv-vfkit.sock", c->run_dir);
     snprintf(docker_sock, sizeof(docker_sock), "%s/docker.sock", c->run_dir);
     snprintf(docker_link, sizeof(docker_link), "%s/docker.sock", c->state_dir);
+    snprintf(sockd_ctl, sizeof(sockd_ctl), "%s/sockd-ctl.sock", c->run_dir);
     snprintf(console_log, sizeof(console_log), "%s/console.log", c->state_dir);
     snprintf(krun_log, sizeof(krun_log), "%s/krun.log", c->state_dir);
     snprintf(gv_log, sizeof(gv_log), "%s/gvproxy.log", c->state_dir);
@@ -840,13 +1137,31 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
     }
 
     /* Launch host orb-sockd over dax:// and wait until BOTH docker.sock AND dax/mux.shm are live */
-    pid_t sockd_pid = spawn_host_sockd(c, c->sockd_bin, dax_shm, vsock_mux, docker_sock, sockd_log);
+    pid_t sockd_pid = spawn_host_sockd(c, c->sockd_bin, dax_shm, vsock_mux,
+                                       docker_sock, sockd_ctl, sockd_log);
     if (sockd_pid > 0) {
         write_pidfile(sockd_pidf, sockd_pid);
     }
     for (int i = 0; i < 200; i++) {
         if (file_exists(docker_sock) && file_exists(dax_shm)) break;
         usleep(50000);
+    }
+
+    /* Start automatic Docker TCP/UDP port sync thread */
+    pthread_t sync_tid;
+    bool sync_started = false;
+    if (!c->no_port_sync) {
+        port_sync_arg_t *sa = calloc(1, sizeof(*sa));
+        if (sa) {
+            sa->cfg = c;
+            snprintf(sa->docker_sock, sizeof(sa->docker_sock), "%s", docker_sock);
+            snprintf(sa->sockd_ctl, sizeof(sa->sockd_ctl), "%s", sockd_ctl);
+            if (pthread_create(&sync_tid, NULL, docker_port_sync_thread, sa) == 0) {
+                sync_started = true;
+            } else {
+                free(sa);
+            }
+        }
     }
 
     unlink(docker_link);
@@ -894,14 +1209,22 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
             if (dead == sockd_pid && !g_stop_requested && vm_pid > 0) {
                 usleep(200000);
                 sockd_pid = spawn_host_sockd(c, c->sockd_bin, dax_shm, vsock_mux,
-                                             docker_sock, sockd_log);
-                if (sockd_pid > 0) write_pidfile(sockd_pidf, sockd_pid);
+                                             docker_sock, sockd_ctl, sockd_log);
+                if (sockd_pid > 0) {
+                    write_pidfile(sockd_pidf, sockd_pid);
+                    g_sockd_restarted = 1;
+                }
             }
             if (dead == gv_pid) {
                 gv_pid = -1;
             }
         }
         usleep(100000);
+    }
+
+    g_stop_requested = 1;
+    if (sync_started) {
+        pthread_join(sync_tid, NULL);
     }
 
     /* Graceful shutdown sequence */
@@ -932,6 +1255,7 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
 
     unlink(docker_sock);
     unlink(docker_link);
+    unlink(sockd_ctl);
     unlink(vsock_mux);
     unlink(vsock_ctl);
     unlink(gv_ctl);
@@ -1124,6 +1448,15 @@ static int cmd_status(const cfg_t *c) {
         }
     }
     printf("docker_host: unix://%s\n", docker_sock);
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        printf("nofile_limit: %llu\n", (unsigned long long)rl.rlim_cur);
+    }
+    char sockd_ctl[PATH_MAX], routes_resp[4096] = {0};
+    snprintf(sockd_ctl, sizeof(sockd_ctl), "%s/sockd-ctl.sock", c->run_dir);
+    if (ctl_request(sockd_ctl, "routes\n", routes_resp, sizeof(routes_resp), 500, false) > 0) {
+        printf("active_routes:\n%s", routes_resp);
+    }
     return pong ? 0 : 1;
 }
 
@@ -1194,7 +1527,7 @@ static void usage(void) {
             "  -c, --cpus N            vCPU count (default: 4)\n"
             "  -m, --memory MiB        RAM limit in MiB (default: 4096)\n"
             "  -d, --disk-size GiB     Sparse Docker data disk size in GiB (default: 32)\n"
-            "  -p, --publish PORT      Forward host 0.0.0.0:PORT -> VM via dax:// (repeatable)\n"
+            "  -p, --publish SPEC      Static forward PORT[/tcp|/udp] or IP:PORT[/udp] via dax://\n"
             "  -v, --mount HOST:GUEST  Mount host directory via virtio-fs (repeatable)\n"
             "  -P, --poller MODE       Guest orb-sockd poller: io_uring|epoll|auto (default: io_uring)\n"
             "      --config FILE       Config file (default: ~/.krundock/config)\n"
@@ -1205,12 +1538,15 @@ static void usage(void) {
             "      --gvproxy PATH      Path to gvproxy binary\n"
             "      --orb-sockd PATH    Path to orb-sockd binary\n"
             "      --no-home           Disable automatic $HOME virtio-fs mount\n"
+            "      --no-port-sync      Disable automatic Docker TCP/UDP port publishing\n"
             "      --docker-symlink    Symlink ~/.docker/run/docker.sock -> krundock docker.sock\n"
             "      --no-net            Disable gvproxy outbound network\n"
             "      --foreground        Run supervisor in foreground (for launchd / brew services)\n");
 }
 
 int main(int argc, char **argv) {
+    raise_nofile_limit();
+
     if (argc < 2) {
         usage();
         return 2;
@@ -1254,6 +1590,7 @@ int main(int argc, char **argv) {
         {"config", required_argument, NULL, 1009},
         {"no-home", no_argument, NULL, 1010},
         {"docker-symlink", no_argument, NULL, 1011},
+        {"no-port-sync", no_argument, NULL, 1012},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0},
     };
@@ -1267,7 +1604,12 @@ int main(int argc, char **argv) {
             case 'c': cfg.cpus = atoi(optarg); break;
             case 'm': cfg.memory_mib = atoi(optarg); break;
             case 'd': cfg.disk_gib = atoi(optarg); break;
-            case 'p': add_port(&cfg, atoi(optarg)); break;
+            case 'p':
+                if (!add_port_spec(&cfg, optarg)) {
+                    fprintf(stderr, "invalid --publish '%s'\n", optarg);
+                    return 2;
+                }
+                break;
             case 'v':
                 if (!add_mount_spec(&cfg, optarg)) {
                     fprintf(stderr, "invalid --mount '%s' (expected HOST:GUEST)\n", optarg);
@@ -1286,6 +1628,7 @@ int main(int argc, char **argv) {
             case 1009: snprintf(cfg.config_path, sizeof(cfg.config_path), "%s", optarg); break;
             case 1010: cfg.no_home = true; break;
             case 1011: cfg.docker_symlink = true; break;
+            case 1012: cfg.no_port_sync = true; break;
             case 'h': usage(); return 0;
             default: return 2;
         }

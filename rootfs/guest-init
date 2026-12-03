@@ -63,6 +63,8 @@ if ip link show eth0 >/dev/null 2>&1; then
     ip link set eth0 mtu 1500 up
     ip route replace default via 192.168.127.1 dev eth0
     printf 'nameserver 192.168.127.1\n' > /etc/resolv.conf
+    grep -q 'host.docker.internal' /etc/hosts 2>/dev/null || \
+        printf '192.168.127.254 host.docker.internal host.containers.internal\n' >> /etc/hosts
 fi
 
 # 5. zram compressed swap (zstd) for cold container anonymous pages
@@ -160,20 +162,14 @@ else
 fi
 
 # 11. Start orb-sockd with io_uring over dax:// + vsock doorbell
-#     Exports Docker API socket + any requested TCP ports from krundock.ports=
-SOCKD_ARGS="--poller ${POLLER} -L dax:///run/orb-dax/mux.shm@vsock://any:17440 -r export:docker->unix:///var/run/docker.sock"
-if [ -n "$PORTS" ]; then
-    OLD_IFS="$IFS"
-    IFS=","
-    for p in $PORTS; do
-        [ -n "$p" ] || continue
-        SOCKD_ARGS="${SOCKD_ARGS} -r export:p${p}->tcp://127.0.0.1:${p}"
-    done
-    IFS="$OLD_IFS"
-fi
-
-# shellcheck disable=SC2086
-orb-sockd $SOCKD_ARGS >/var/log/orb-sockd.log 2>&1 &
+#     Exports Docker API socket + wildcard TCP and UDP exports (any container port works dynamically!)
+orb-sockd \
+    --poller "${POLLER}" \
+    -L dax:///run/orb-dax/mux.shm@vsock://any:17440 \
+    -r export:docker->unix:///var/run/docker.sock \
+    -r 'export:tcp:*->tcp://127.0.0.1:*' \
+    -r 'export:udp:*->udp://127.0.0.1:*' \
+    >/var/log/orb-sockd.log 2>&1 &
 SOCKD_PID=$!
 sleep 0.1
 log "orb-sockd started (pid=$SOCKD_PID, poller=$POLLER):"
@@ -234,8 +230,13 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
 
     if [ "$SHUTTING_DOWN" -eq 0 ] && ! kill -0 "$SOCKD_PID" 2>/dev/null; then
         log "orb-sockd exited unexpectedly; restarting..."
-        # shellcheck disable=SC2086
-        orb-sockd $SOCKD_ARGS >/var/log/orb-sockd.log 2>&1 &
+        orb-sockd \
+            --poller "${POLLER}" \
+            -L dax:///run/orb-dax/mux.shm@vsock://any:17440 \
+            -r export:docker->unix:///var/run/docker.sock \
+            -r 'export:tcp:*->tcp://127.0.0.1:*' \
+            -r 'export:udp:*->udp://127.0.0.1:*' \
+            >/var/log/orb-sockd.log 2>&1 &
         SOCKD_PID=$!
     fi
 done
