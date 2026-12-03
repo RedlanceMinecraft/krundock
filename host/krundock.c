@@ -76,6 +76,7 @@ extern int32_t krun_start_enter(uint32_t ctx_id);
 
 #define MAX_PORTS 256
 #define MAX_MOUNTS 32
+#define MAX_HSOCKS 16
 #define VSOCK_MUX_PORT 17440
 #define VSOCK_CTL_PORT 17441
 #define DAX_SHM_SIZE (64ULL * 1024ULL * 1024ULL)
@@ -90,6 +91,11 @@ typedef struct {
     char host_path[PATH_MAX];
     char guest_path[PATH_MAX];
 } mount_spec_t;
+
+typedef struct {
+    char host_path[PATH_MAX];
+    char guest_path[PATH_MAX];
+} hsock_spec_t;
 
 typedef struct {
     int cpus;
@@ -112,6 +118,8 @@ typedef struct {
     int n_ports;
     mount_spec_t mounts[MAX_MOUNTS];
     int n_mounts;
+    hsock_spec_t hsocks[MAX_HSOCKS];
+    int n_hsocks;
 } cfg_t;
 
 static volatile sig_atomic_t g_stop_requested = 0;
@@ -288,6 +296,31 @@ static bool add_mount_spec(cfg_t *c, const char *spec) {
     return true;
 }
 
+static bool add_hsock_spec(cfg_t *c, const char *spec) {
+    if (!spec || !spec[0] || c->n_hsocks >= MAX_HSOCKS) return false;
+    char hp[PATH_MAX], gp[PATH_MAX];
+    const char *colon = strchr(spec, ':');
+    if (colon) {
+        if (colon == spec || !colon[1]) return false;
+        size_t hlen = (size_t)(colon - spec);
+        if (hlen >= PATH_MAX) return false;
+        memcpy(hp, spec, hlen);
+        hp[hlen] = '\0';
+        snprintf(gp, sizeof(gp), "%s", colon + 1);
+    } else {
+        snprintf(hp, sizeof(hp), "%s", spec);
+        snprintf(gp, sizeof(gp), "%s", spec);
+    }
+    if (hp[0] != '/' || gp[0] != '/') return false;
+    for (int i = 0; i < c->n_hsocks; i++) {
+        if (strcmp(c->hsocks[i].guest_path, gp) == 0) return true;
+    }
+    snprintf(c->hsocks[c->n_hsocks].host_path, PATH_MAX, "%s", hp);
+    snprintf(c->hsocks[c->n_hsocks].guest_path, PATH_MAX, "%s", gp);
+    c->n_hsocks++;
+    return true;
+}
+
 static char *trim_ws(char *s) {
     while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
     size_t len = strlen(s);
@@ -330,6 +363,7 @@ static void load_config_file(cfg_t *c, const char *path) {
         else if (strcmp(k, "docker_symlink") == 0) c->docker_symlink = parse_bool_val(v);
         else if (strcmp(k, "publish") == 0) add_port_spec(c, v);
         else if (strcmp(k, "mount") == 0) add_mount_spec(c, v);
+        else if (strcmp(k, "host_socket") == 0) add_hsock_spec(c, v);
     }
     fclose(f);
 }
@@ -361,6 +395,8 @@ static void ensure_default_config(const cfg_t *c) {
             "docker_symlink=false\n"
             "# Extra host directory mounts (repeatable):\n"
             "# mount=/var/lib/pelican:/var/lib/pelican\n"
+            "# Forward host AF_UNIX sockets into the VM via dax:// (repeatable):\n"
+            "# host_socket=/tmp/.s.PGSQL.5432:/tmp/.s.PGSQL.5432\n"
             "# Extra static port forwards (optional, auto_ports handles Docker ports automatically):\n"
             "# publish=25566\n"
             "# publish=19132/udp\n");
@@ -559,6 +595,14 @@ static int run_vm_process(const cfg_t *c, const char *kernel_path, const char *i
         }
     }
 
+    if (c->n_hsocks > 0) {
+        pos += snprintf(cmdline + pos, sizeof(cmdline) - (size_t)pos, " krundock.hsocks=");
+        for (int i = 0; i < c->n_hsocks; i++) {
+            pos += snprintf(cmdline + pos, sizeof(cmdline) - (size_t)pos, "%shs%d:%s",
+                            (i > 0) ? "," : "", i, c->hsocks[i].guest_path);
+        }
+    }
+
     uint32_t kfmt = KRUN_KERNEL_FORMAT_RAW;
     size_t klen = strlen(kernel_path);
     if (klen > 3 && strcmp(kernel_path + klen - 3, ".gz") == 0) {
@@ -674,11 +718,12 @@ static pid_t spawn_host_sockd(const cfg_t *c, const char *sockd_bin,
             if (devnull > 2) close(devnull);
         }
 
-        char *argv[20 + MAX_PORTS * 2];
+        char *argv[20 + MAX_PORTS * 2 + MAX_HSOCKS * 2];
         int argc = 0;
         char connect_uri[PATH_MAX * 2 + 32];
         char docker_route[PATH_MAX + 32];
         static char port_routes[MAX_PORTS][128];
+        static char hsock_routes[MAX_HSOCKS][PATH_MAX + 64];
 
         snprintf(connect_uri, sizeof(connect_uri), "dax://%s@unix://%s", dax_shm, vsock_mux);
         snprintf(docker_route, sizeof(docker_route), "unix://%s->mux://docker", docker_sock);
@@ -698,6 +743,12 @@ static pid_t spawn_host_sockd(const cfg_t *c, const char *sockd_bin,
                      proto, c->ports[i].ip, c->ports[i].port, proto, c->ports[i].port);
             argv[argc++] = "-r";
             argv[argc++] = port_routes[i];
+        }
+        for (int i = 0; i < c->n_hsocks; i++) {
+            snprintf(hsock_routes[i], sizeof(hsock_routes[i]),
+                     "export:hs%d->unix://%s", i, c->hsocks[i].host_path);
+            argv[argc++] = "-r";
+            argv[argc++] = hsock_routes[i];
         }
         argv[argc] = NULL;
 
@@ -1529,6 +1580,7 @@ static void usage(void) {
             "  -d, --disk-size GiB     Sparse Docker data disk size in GiB (default: 32)\n"
             "  -p, --publish SPEC      Static forward PORT[/tcp|/udp] or IP:PORT[/udp] via dax://\n"
             "  -v, --mount HOST:GUEST  Mount host directory via virtio-fs (repeatable)\n"
+            "      --host-socket H[:G] Forward host AF_UNIX socket into VM via dax:// (repeatable)\n"
             "  -P, --poller MODE       Guest orb-sockd poller: io_uring|epoll|auto (default: io_uring)\n"
             "      --config FILE       Config file (default: ~/.krundock/config)\n"
             "      --zram PCT          Guest zram swap %% of RAM, 0 to disable (default: 50)\n"
@@ -1591,6 +1643,7 @@ int main(int argc, char **argv) {
         {"no-home", no_argument, NULL, 1010},
         {"docker-symlink", no_argument, NULL, 1011},
         {"no-port-sync", no_argument, NULL, 1012},
+        {"host-socket", required_argument, NULL, 1013},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0},
     };
@@ -1629,6 +1682,12 @@ int main(int argc, char **argv) {
             case 1010: cfg.no_home = true; break;
             case 1011: cfg.docker_symlink = true; break;
             case 1012: cfg.no_port_sync = true; break;
+            case 1013:
+                if (!add_hsock_spec(&cfg, optarg)) {
+                    fprintf(stderr, "invalid --host-socket '%s' (expected /HOST[:/GUEST])\n", optarg);
+                    return 2;
+                }
+                break;
             case 'h': usage(); return 0;
             default: return 2;
         }

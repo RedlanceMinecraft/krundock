@@ -12,9 +12,12 @@ log() {
     printf '[krundock-guest] %s\n' "$*"
 }
 
-# 1. Essential virtual filesystems & cgroups v2
-mkdir -p /dev/pts /dev/shm /run /tmp /var/run /var/log /var/lib/docker /run/orb-dax
+# 1. Essential virtual filesystems, macOS /private symlinks & cgroups v2
+mkdir -p /dev/pts /dev/shm /run /tmp /var/run /var/log /var/lib/docker /run/orb-dax /private
 chmod 1777 /tmp /dev/shm
+ln -sfn /var /private/var
+ln -sfn /etc /private/etc
+ln -sfn /tmp /private/tmp
 mount -t devpts -o gid=5,mode=620 devpts /dev/pts 2>/dev/null || true
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null || true
 mount -t tmpfs -o mode=0755 tmpfs /var/log 2>/dev/null || true
@@ -25,6 +28,7 @@ hostname krundock
 # 2. Parse kernel cmdline krundock.* parameters
 PORTS=""
 HOST_MOUNTS=""
+HSOCKS=""
 DATA_DEV=""
 ZRAM_PCT="50"
 POLLER="io_uring"
@@ -32,6 +36,7 @@ for arg in $(cat /proc/cmdline); do
     case "$arg" in
         krundock.ports=*)   PORTS="${arg#krundock.ports=}" ;;
         krundock.mounts=*)  HOST_MOUNTS="${arg#krundock.mounts=}" ;;
+        krundock.hsocks=*)  HSOCKS="${arg#krundock.hsocks=}" ;;
         krundock.zram=*)    ZRAM_PCT="${arg#krundock.zram=}" ;;
         krundock.poller=*)  POLLER="${arg#krundock.poller=}" ;;
     esac
@@ -132,7 +137,52 @@ fi
 # 9. Raise NOFILE limits for Docker & orb-sockd
 ulimit -n 1048576 2>/dev/null || ulimit -n 131072 2>/dev/null || true
 
-# 10. Start containerd + dockerd (with io_uring-enabled seccomp profile!)
+# 10. Start orb-sockd BEFORE dockerd so forwarded host_socket Unix sockets exist
+#     before dockerd auto-starts containers with restart:always/unless-stopped.
+start_orb_sockd() {
+    set -- \
+        --poller "${POLLER}" \
+        -L dax:///run/orb-dax/mux.shm@vsock://any:17440 \
+        -r 'export:docker->unix:///var/run/docker.sock' \
+        -r 'export:tcp:*->tcp://127.0.0.1:*' \
+        -r 'export:udp:*->udp://127.0.0.1:*'
+    if [ -n "$HSOCKS" ]; then
+        OLD_IFS="$IFS"
+        IFS=","
+        for entry in $HSOCKS; do
+            name="${entry%%:*}"
+            dst="${entry#*:}"
+            if [ -n "$name" ] && [ -n "$dst" ]; then
+                mkdir -p "$(dirname "$dst")"
+                set -- "$@" -r "unix://${dst}?mode=0777->mux://${name}"
+            fi
+        done
+        IFS="$OLD_IFS"
+    fi
+    orb-sockd "$@" >/var/log/orb-sockd.log 2>&1 &
+    SOCKD_PID=$!
+}
+
+start_orb_sockd
+if [ -n "$HSOCKS" ]; then
+    OLD_IFS="$IFS"
+    IFS=","
+    for entry in $HSOCKS; do
+        dst="${entry#*:}"
+        [ -n "$dst" ] || continue
+        for _ in $(seq 1 40); do
+            [ -S "$dst" ] && break
+            sleep 0.05
+        done
+    done
+    IFS="$OLD_IFS"
+else
+    sleep 0.05
+fi
+log "orb-sockd started (pid=$SOCKD_PID, poller=$POLLER):"
+cat /var/log/orb-sockd.log || true
+
+# 11. Start containerd + dockerd (with io_uring-enabled seccomp profile!)
 mkdir -p /etc/docker /run/containerd
 containerd >/var/log/containerd.log 2>&1 &
 CONTAINERD_PID=$!
@@ -160,20 +210,6 @@ if [ -S /var/run/docker.sock ]; then
 else
     log "ERROR: dockerd did not create /var/run/docker.sock in time (see /var/log/dockerd.log)"
 fi
-
-# 11. Start orb-sockd with io_uring over dax:// + vsock doorbell
-#     Exports Docker API socket + wildcard TCP and UDP exports (any container port works dynamically!)
-orb-sockd \
-    --poller "${POLLER}" \
-    -L dax:///run/orb-dax/mux.shm@vsock://any:17440 \
-    -r 'export:docker->unix:///var/run/docker.sock' \
-    -r 'export:tcp:*->tcp://127.0.0.1:*' \
-    -r 'export:udp:*->udp://127.0.0.1:*' \
-    >/var/log/orb-sockd.log 2>&1 &
-SOCKD_PID=$!
-sleep 0.1
-log "orb-sockd started (pid=$SOCKD_PID, poller=$POLLER):"
-cat /var/log/orb-sockd.log || true
 
 # 12. Cold page-cache reclaimer (keeps host phys_footprint tight via virtio-balloon MODE_REPLACE)
 (
@@ -230,13 +266,6 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
 
     if [ "$SHUTTING_DOWN" -eq 0 ] && ! kill -0 "$SOCKD_PID" 2>/dev/null; then
         log "orb-sockd exited unexpectedly; restarting..."
-        orb-sockd \
-            --poller "${POLLER}" \
-            -L dax:///run/orb-dax/mux.shm@vsock://any:17440 \
-            -r 'export:docker->unix:///var/run/docker.sock' \
-            -r 'export:tcp:*->tcp://127.0.0.1:*' \
-            -r 'export:udp:*->udp://127.0.0.1:*' \
-            >/var/log/orb-sockd.log 2>&1 &
-        SOCKD_PID=$!
+        start_orb_sockd
     fi
 done
