@@ -91,7 +91,10 @@ typedef struct {
     int zram_pct;
     bool foreground;
     bool no_net;
+    bool no_home;
+    bool docker_symlink;
     char poller[32];
+    char config_path[PATH_MAX];
     char image_dir[PATH_MAX];
     char state_dir[PATH_MAX];
     char run_dir[PATH_MAX];
@@ -171,6 +174,11 @@ static bool find_binary(const char *explicit_path, const char *name, char *out, 
             snprintf(out, out_sz, "%s", cand);
             return true;
         }
+        snprintf(cand, sizeof(cand), "%s/../libexec/%s", exe_dir, name);
+        if (access(cand, X_OK) == 0) {
+            snprintf(out, out_sz, "%s", cand);
+            return true;
+        }
     }
 
     const char *extra_dirs[] = {"/opt/homebrew/bin", "/usr/local/bin", NULL};
@@ -200,6 +208,110 @@ static bool find_binary(const char *explicit_path, const char *name, char *out, 
     return false;
 }
 
+static bool add_port(cfg_t *c, int port) {
+    if (port <= 0 || port > 65535) return false;
+    for (int i = 0; i < c->n_ports; i++) {
+        if (c->ports[i] == port) return true;
+    }
+    if (c->n_ports >= MAX_PORTS) return false;
+    c->ports[c->n_ports++] = port;
+    return true;
+}
+
+static bool add_mount_spec(cfg_t *c, const char *spec) {
+    if (c->n_mounts >= MAX_MOUNTS) return false;
+    const char *colon = strchr(spec, ':');
+    if (!colon || colon == spec || !colon[1]) return false;
+    size_t hlen = (size_t)(colon - spec);
+    if (hlen >= PATH_MAX) return false;
+    char hp[PATH_MAX], gp[PATH_MAX];
+    memcpy(hp, spec, hlen);
+    hp[hlen] = '\0';
+    snprintf(gp, sizeof(gp), "%s", colon + 1);
+    for (int i = 0; i < c->n_mounts; i++) {
+        if (strcmp(c->mounts[i].guest_path, gp) == 0) return true;
+    }
+    snprintf(c->mounts[c->n_mounts].host_path, PATH_MAX, "%s", hp);
+    snprintf(c->mounts[c->n_mounts].guest_path, PATH_MAX, "%s", gp);
+    c->n_mounts++;
+    return true;
+}
+
+static char *trim_ws(char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        s[--len] = '\0';
+    }
+    return s;
+}
+
+static bool parse_bool_val(const char *v) {
+    return strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "yes") == 0 || strcmp(v, "on") == 0;
+}
+
+static void load_config_file(cfg_t *c, const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[2048];
+    while (fgets(line, sizeof(line), f)) {
+        char *s = trim_ws(line);
+        if (!s[0] || s[0] == '#') continue;
+        char *eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *k = trim_ws(s);
+        char *v = trim_ws(eq + 1);
+        if (strcmp(k, "cpus") == 0) c->cpus = atoi(v);
+        else if (strcmp(k, "memory") == 0) c->memory_mib = atoi(v);
+        else if (strcmp(k, "disk_size") == 0) c->disk_gib = atoi(v);
+        else if (strcmp(k, "zram") == 0) c->zram_pct = atoi(v);
+        else if (strcmp(k, "poller") == 0) snprintf(c->poller, sizeof(c->poller), "%s", v);
+        else if (strcmp(k, "image_dir") == 0) snprintf(c->image_dir, sizeof(c->image_dir), "%s", v);
+        else if (strcmp(k, "state_dir") == 0) snprintf(c->state_dir, sizeof(c->state_dir), "%s", v);
+        else if (strcmp(k, "run_dir") == 0) snprintf(c->run_dir, sizeof(c->run_dir), "%s", v);
+        else if (strcmp(k, "gvproxy") == 0) snprintf(c->gvproxy_bin, sizeof(c->gvproxy_bin), "%s", v);
+        else if (strcmp(k, "orb_sockd") == 0) snprintf(c->sockd_bin, sizeof(c->sockd_bin), "%s", v);
+        else if (strcmp(k, "no_net") == 0) c->no_net = parse_bool_val(v);
+        else if (strcmp(k, "no_home") == 0) c->no_home = parse_bool_val(v);
+        else if (strcmp(k, "docker_symlink") == 0) c->docker_symlink = parse_bool_val(v);
+        else if (strcmp(k, "publish") == 0) add_port(c, atoi(v));
+        else if (strcmp(k, "mount") == 0) add_mount_spec(c, v);
+    }
+    fclose(f);
+}
+
+static void ensure_default_config(const cfg_t *c) {
+    if (!c->config_path[0] || file_exists(c->config_path)) return;
+    char parent[PATH_MAX];
+    snprintf(parent, sizeof(parent), "%s", c->config_path);
+    char *slash = strrchr(parent, '/');
+    if (slash) {
+        *slash = '\0';
+        mkdir_p(parent, 0755);
+    }
+    FILE *f = fopen(c->config_path, "w");
+    if (!f) return;
+    fprintf(f,
+            "# krundock configuration (read automatically by `brew services start krundock`)\n"
+            "# After editing, run: brew services restart krundock\n"
+            "cpus=4\n"
+            "memory=4096\n"
+            "disk_size=32\n"
+            "zram=50\n"
+            "poller=io_uring\n"
+            "# Auto-mount $HOME into the VM at the same path (set true to disable)\n"
+            "no_home=false\n"
+            "# Symlink ~/.docker/run/docker.sock -> krundock docker.sock\n"
+            "docker_symlink=false\n"
+            "# Extra host directory mounts (repeatable):\n"
+            "# mount=/var/lib/pelican:/var/lib/pelican\n"
+            "# Publish TCP ports from VM to host via zero-copy dax:// (repeatable):\n"
+            "# publish=25566\n"
+            "# publish=8443\n");
+    fclose(f);
+}
+
 static void init_defaults(cfg_t *c) {
     memset(c, 0, sizeof(*c));
     c->cpus = 4;
@@ -211,6 +323,7 @@ static void init_defaults(cfg_t *c) {
     const char *home = getenv("HOME");
     if (!home) home = "/tmp";
     snprintf(c->state_dir, sizeof(c->state_dir), "%s/.krundock", home);
+    snprintf(c->config_path, sizeof(c->config_path), "%s/config", c->state_dir);
     snprintf(c->run_dir, sizeof(c->run_dir), "/tmp/krundock-%u", (unsigned)getuid());
 
     char exe_dir[PATH_MAX];
@@ -555,13 +668,25 @@ static bool resolve_kernel_path(const cfg_t *c, char *out, size_t out_sz) {
     }
     snprintf(cand, sizeof(cand), "%s/Image.zst", c->image_dir);
     if (file_exists(cand)) {
-        char cached[PATH_MAX];
+        char cached[PATH_MAX], stamp_path[PATH_MAX];
         snprintf(cached, sizeof(cached), "%s/Image", c->state_dir);
+        snprintf(stamp_path, sizeof(stamp_path), "%s/Image.stamp", c->state_dir);
         struct stat st_zst, st_raw;
+        char want_stamp[PATH_MAX + 64] = {0};
+        char have_stamp[PATH_MAX + 64] = {0};
         bool need_unpack = true;
-        if (stat(cand, &st_zst) == 0 && stat(cached, &st_raw) == 0 &&
-            st_raw.st_size > 0 && st_raw.st_mtime >= st_zst.st_mtime) {
-            need_unpack = false;
+        if (stat(cand, &st_zst) == 0) {
+            snprintf(want_stamp, sizeof(want_stamp), "%s %lld %ld\n",
+                     cand, (long long)st_zst.st_size, (long)st_zst.st_mtime);
+            FILE *sf = fopen(stamp_path, "r");
+            if (sf) {
+                if (fgets(have_stamp, sizeof(have_stamp), sf) &&
+                    strcmp(have_stamp, want_stamp) == 0 &&
+                    stat(cached, &st_raw) == 0 && st_raw.st_size > 0) {
+                    need_unpack = false;
+                }
+                fclose(sf);
+            }
         }
         if (need_unpack) {
             char zstd_bin[PATH_MAX];
@@ -578,6 +703,11 @@ static bool resolve_kernel_path(const cfg_t *c, char *out, size_t out_sz) {
             if (p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
                 fprintf(stderr, "krundock: failed to decompress %s\n", cand);
                 return false;
+            }
+            FILE *sf = fopen(stamp_path, "w");
+            if (sf) {
+                fputs(want_stamp, sf);
+                fclose(sf);
             }
         }
         snprintf(out, out_sz, "%s", cached);
@@ -723,6 +853,20 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
     if (symlink(docker_sock, docker_link) != 0) {
         /* non-fatal */
     }
+    if (c->docker_symlink) {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            char ddir[PATH_MAX], dlink[PATH_MAX];
+            snprintf(ddir, sizeof(ddir), "%s/.docker/run", home);
+            snprintf(dlink, sizeof(dlink), "%s/docker.sock", ddir);
+            if (mkdir_p(ddir, 0755) == 0) {
+                unlink(dlink);
+                if (symlink(docker_sock, dlink) != 0) {
+                    /* non-fatal */
+                }
+            }
+        }
+    }
 
     uint64_t boot_ms = now_ms() - t0;
     if (notify_fd >= 0) {
@@ -847,6 +991,15 @@ static int cmd_start(cfg_t *c) {
         mkdir_p(c->run_dir, 0700) < 0) {
         perror("krundock: mkdir");
         return 1;
+    }
+    ensure_default_config(c);
+    if (!c->no_home) {
+        const char *home = getenv("HOME");
+        if (home && home[0] == '/' && file_exists(home)) {
+            char spec[PATH_MAX * 2 + 2];
+            snprintf(spec, sizeof(spec), "%s:%s", home, home);
+            add_mount_spec(c, spec);
+        }
     }
     if (!ensure_sparse_disk(data_path, c->disk_gib)) return 1;
 
@@ -1044,14 +1197,17 @@ static void usage(void) {
             "  -p, --publish PORT      Forward host 0.0.0.0:PORT -> VM via dax:// (repeatable)\n"
             "  -v, --mount HOST:GUEST  Mount host directory via virtio-fs (repeatable)\n"
             "  -P, --poller MODE       Guest orb-sockd poller: io_uring|epoll|auto (default: io_uring)\n"
+            "      --config FILE       Config file (default: ~/.krundock/config)\n"
             "      --zram PCT          Guest zram swap %% of RAM, 0 to disable (default: 50)\n"
             "      --image-dir DIR     Directory containing Image.zst, initramfs.cpio.zst, rootfs.squashfs\n"
             "      --state-dir DIR     Persistent state dir (default: ~/.krundock)\n"
             "      --run-dir DIR       Short runtime socket dir (default: /tmp/krundock-<uid>)\n"
             "      --gvproxy PATH      Path to gvproxy binary\n"
             "      --orb-sockd PATH    Path to orb-sockd binary\n"
+            "      --no-home           Disable automatic $HOME virtio-fs mount\n"
+            "      --docker-symlink    Symlink ~/.docker/run/docker.sock -> krundock docker.sock\n"
             "      --no-net            Disable gvproxy outbound network\n"
-            "      --foreground        Run supervisor in foreground (for launchd)\n");
+            "      --foreground        Run supervisor in foreground (for launchd / brew services)\n");
 }
 
 int main(int argc, char **argv) {
@@ -1069,6 +1225,17 @@ int main(int argc, char **argv) {
     cfg_t cfg;
     init_defaults(&cfg);
 
+    /* Pre-scan for --config / --state-dir so config file loads before CLI overrides */
+    for (int i = 2; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--state-dir") == 0) {
+            snprintf(cfg.state_dir, sizeof(cfg.state_dir), "%s", argv[i + 1]);
+            snprintf(cfg.config_path, sizeof(cfg.config_path), "%s/config", cfg.state_dir);
+        } else if (strcmp(argv[i], "--config") == 0) {
+            snprintf(cfg.config_path, sizeof(cfg.config_path), "%s", argv[i + 1]);
+        }
+    }
+    load_config_file(&cfg, cfg.config_path);
+
     static const struct option long_opts[] = {
         {"cpus", required_argument, NULL, 'c'},
         {"memory", required_argument, NULL, 'm'},
@@ -1084,6 +1251,9 @@ int main(int argc, char **argv) {
         {"orb-sockd", required_argument, NULL, 1006},
         {"no-net", no_argument, NULL, 1007},
         {"foreground", no_argument, NULL, 1008},
+        {"config", required_argument, NULL, 1009},
+        {"no-home", no_argument, NULL, 1010},
+        {"docker-symlink", no_argument, NULL, 1011},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0},
     };
@@ -1097,25 +1267,11 @@ int main(int argc, char **argv) {
             case 'c': cfg.cpus = atoi(optarg); break;
             case 'm': cfg.memory_mib = atoi(optarg); break;
             case 'd': cfg.disk_gib = atoi(optarg); break;
-            case 'p':
-                if (cfg.n_ports < MAX_PORTS) {
-                    int port = atoi(optarg);
-                    if (port > 0 && port <= 65535) cfg.ports[cfg.n_ports++] = port;
-                }
-                break;
+            case 'p': add_port(&cfg, atoi(optarg)); break;
             case 'v':
-                if (cfg.n_mounts < MAX_MOUNTS) {
-                    char *colon = strchr(optarg, ':');
-                    if (!colon || colon == optarg || !colon[1]) {
-                        fprintf(stderr, "invalid --mount '%s' (expected HOST:GUEST)\n", optarg);
-                        return 2;
-                    }
-                    size_t hlen = (size_t)(colon - optarg);
-                    if (hlen >= PATH_MAX) return 2;
-                    memcpy(cfg.mounts[cfg.n_mounts].host_path, optarg, hlen);
-                    cfg.mounts[cfg.n_mounts].host_path[hlen] = '\0';
-                    snprintf(cfg.mounts[cfg.n_mounts].guest_path, PATH_MAX, "%s", colon + 1);
-                    cfg.n_mounts++;
+                if (!add_mount_spec(&cfg, optarg)) {
+                    fprintf(stderr, "invalid --mount '%s' (expected HOST:GUEST)\n", optarg);
+                    return 2;
                 }
                 break;
             case 'P': snprintf(cfg.poller, sizeof(cfg.poller), "%s", optarg); break;
@@ -1127,6 +1283,9 @@ int main(int argc, char **argv) {
             case 1006: snprintf(cfg.sockd_bin, sizeof(cfg.sockd_bin), "%s", optarg); break;
             case 1007: cfg.no_net = true; break;
             case 1008: cfg.foreground = true; break;
+            case 1009: snprintf(cfg.config_path, sizeof(cfg.config_path), "%s", optarg); break;
+            case 1010: cfg.no_home = true; break;
+            case 1011: cfg.docker_symlink = true; break;
             case 'h': usage(); return 0;
             default: return 2;
         }

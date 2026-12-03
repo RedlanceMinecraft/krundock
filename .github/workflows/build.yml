@@ -79,22 +79,29 @@ jobs:
           brew install slp/krun/libkrun
           echo "dir=/opt/homebrew/opt/libkrun/lib" >> "$GITHUB_OUTPUT"
 
-      - name: Build & sign krundock
+      - name: Build & sign krundock + bundle gvproxy
         run: |
           make LIBKRUN_LIB="${{ steps.libkrun.outputs.dir }}"
           ./krundock --help
           otool -L ./krundock
+          mkdir -p out-macos/bin out-macos/libexec out-macos/share/krundock
+          cp krundock out-macos/bin/krundock
+          cp host/krundock.entitlements out-macos/share/krundock/krundock.entitlements
+          if ! command -v go >/dev/null 2>&1; then
+            brew install go
+          fi
+          GOBIN="$PWD/out-macos/libexec" go install github.com/containers/gvisor-tap-vsock/cmd/gvproxy@v0.9.1
+          codesign --force -s - out-macos/libexec/gvproxy
+          ls -lh out-macos/bin/krundock out-macos/libexec/gvproxy
 
       - name: Upload macOS host artifact
         uses: actions/upload-artifact@v4
         with:
           name: krundock-macos-arm64
-          path: |
-            krundock
-            host/krundock.entitlements
+          path: out-macos
 
-  release:
-    name: Publish GitHub Release
+  release-and-tap:
+    name: Publish Release & Bump homebrew-tap
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-vm-image, build-macos]
     runs-on: ubuntu-latest
@@ -103,19 +110,56 @@ jobs:
         with:
           path: artifacts
 
-      - name: Package release tarballs
+      - name: Package Homebrew tarball, Publish Release & Bump Formula/krundock.rb
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
         run: |
-          mkdir -p release
-          tar -czf release/krundock-vm-arm64.tar.gz -C artifacts/krundock-vm-arm64 .
-          tar -czf release/krundock-macos-arm64.tar.gz -C artifacts/krundock-macos-arm64 .
-          (cd release && sha256sum *.tar.gz > SHA256SUMS)
-          ls -lh release/
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          ver="${tag#v}"
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            release/krundock-vm-arm64.tar.gz
-            release/krundock-macos-arm64.tar.gz
-            release/SHA256SUMS
-          generate_release_notes: true
+          rm -rf pkg krundock-macos-arm64.tar.gz
+          mkdir -p pkg/bin pkg/libexec pkg/share/krundock
+          cp artifacts/krundock-macos-arm64/bin/krundock pkg/bin/krundock
+          cp artifacts/krundock-macos-arm64/libexec/gvproxy pkg/libexec/gvproxy
+          cp artifacts/krundock-macos-arm64/share/krundock/krundock.entitlements pkg/share/krundock/
+          cp artifacts/krundock-vm-arm64/* pkg/share/krundock/
+          chmod 755 pkg/bin/krundock pkg/libexec/gvproxy
+          tar -czf krundock-macos-arm64.tar.gz -C pkg bin libexec share
+          sha=$(sha256sum krundock-macos-arm64.tar.gz | awk '{print $1}')
+          echo "sha256=$sha"
+          ls -lh krundock-macos-arm64.tar.gz
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" krundock-macos-arm64.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" krundock-macos-arm64.tar.gz \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$tag" --generate-notes
+          fi
+
+          if [ -z "${TAP_DEPLOY_KEY:-}" ]; then
+            echo "TAP_DEPLOY_KEY not configured; skipping automatic tap bump"
+            exit 0
+          fi
+
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/krundock-macos-arm64.tar.gz"
+          key=$(mktemp)
+          chmod 600 "$key"
+          printf '%s\n' "$TAP_DEPLOY_KEY" > "$key"
+          trap 'rm -f "$key"' EXIT
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+
+          git clone -q --depth 1 git@github.com:RedlanceMinecraft/homebrew-tap.git tap
+          if [ -f tap/Formula/krundock.rb ]; then
+            perl -pi -e "s|^  url \".*\"|  url \"$url\"|; s|^  version \".*\"|  version \"$ver\"|; s|^  sha256 \".*\"|  sha256 \"$sha\"|" tap/Formula/krundock.rb
+            if ! git -C tap diff --quiet; then
+              git -C tap -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit -qam "krundock $ver"
+              for _ in 1 2 3 4 5; do
+                git -C tap pull --rebase -q && git -C tap push -q && break
+                sleep 3
+              done
+            fi
+          fi
