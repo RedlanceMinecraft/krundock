@@ -166,7 +166,7 @@ fi
 orb-sockd \
     --poller "${POLLER}" \
     -L dax:///run/orb-dax/mux.shm@vsock://any:17440 \
-    -r export:docker->unix:///var/run/docker.sock \
+    -r 'export:docker->unix:///var/run/docker.sock' \
     -r 'export:tcp:*->tcp://127.0.0.1:*' \
     -r 'export:udp:*->udp://127.0.0.1:*' \
     >/var/log/orb-sockd.log 2>&1 &
@@ -233,7 +233,7 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
         orb-sockd \
             --poller "${POLLER}" \
             -L dax:///run/orb-dax/mux.shm@vsock://any:17440 \
-            -r export:docker->unix:///var/run/docker.sock \
+            -r 'export:docker->unix:///var/run/docker.sock' \
             -r 'export:tcp:*->tcp://127.0.0.1:*' \
             -r 'export:udp:*->udp://127.0.0.1:*' \
             >/var/log/orb-sockd.log 2>&1 &
