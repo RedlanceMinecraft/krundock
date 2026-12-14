@@ -12,6 +12,14 @@ log() {
     printf '[krundock-guest] %s\n' "$*"
 }
 
+proc_alive() {
+    [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null || return 1
+    case "$(awk '/^State:/ {print $2; exit}' "/proc/$1/status" 2>/dev/null)" in
+        Z|X|"") return 1 ;;
+    esac
+    return 0
+}
+
 # 1. Essential virtual filesystems, macOS /private symlinks & cgroups v2
 mkdir -p /dev/pts /dev/shm /run /tmp /var/run /var/log /var/lib/docker /run/orb-dax /private
 chmod 1777 /tmp /dev/shm
@@ -121,6 +129,21 @@ for dev in /dev/vda /dev/vdb /dev/vdc; do
 done
 
 if [ -n "$DATA_DEV" ]; then
+    # Run automatic ext4 check & journal replay on existing disks before mounting.
+    # dumpe2fs -h exits 0 only if an ext2/3/4 superblock already exists (skips brand-new zero disks).
+    if dumpe2fs -h "$DATA_DEV" >/dev/null 2>&1; then
+        if e2fsck -p "$DATA_DEV" >/var/log/e2fsck.log 2>&1; then
+            log "e2fsck -p $DATA_DEV: clean"
+        else
+            FSCK_RC=$?
+            if [ "$FSCK_RC" -le 2 ]; then
+                log "e2fsck -p $DATA_DEV repaired metadata cleanly (rc=$FSCK_RC)"
+            else
+                log "WARNING: e2fsck -p $DATA_DEV returned rc=$FSCK_RC; running automatic e2fsck -fy..."
+                e2fsck -fy "$DATA_DEV" >>/var/log/e2fsck.log 2>&1 || true
+            fi
+        fi
+    fi
     if ! mount -t ext4 -o noatime,nodiratime "$DATA_DEV" /var/lib/docker 2>/dev/null; then
         log "formatting fresh ext4 Docker data disk on $DATA_DEV..."
         mkfs.ext4 -q -F -m 0 -L krundock-data "$DATA_DEV"
@@ -184,26 +207,30 @@ cat /var/log/orb-sockd.log || true
 
 # 11. Start containerd + dockerd (with io_uring-enabled seccomp profile!)
 mkdir -p /etc/docker /run/containerd
-containerd >/var/log/containerd.log 2>&1 &
-CONTAINERD_PID=$!
 
-# Wait briefly for containerd socket
-for _ in $(seq 1 50); do
-    [ -S /run/containerd/containerd.sock ] && break
-    sleep 0.05
-done
+start_containerd() {
+    containerd >>/var/log/containerd.log 2>&1 &
+    CONTAINERD_PID=$!
+    for _ in $(seq 1 50); do
+        [ -S /run/containerd/containerd.sock ] && break
+        sleep 0.05
+    done
+}
 
-dockerd \
-    --config-file=/etc/docker/daemon.json \
-    --containerd=/run/containerd/containerd.sock \
-    >/var/log/dockerd.log 2>&1 &
-DOCKERD_PID=$!
+start_dockerd() {
+    dockerd \
+        --config-file=/etc/docker/daemon.json \
+        --containerd=/run/containerd/containerd.sock \
+        >>/var/log/dockerd.log 2>&1 &
+    DOCKERD_PID=$!
+    for _ in $(seq 1 100); do
+        [ -S /var/run/docker.sock ] && break
+        sleep 0.05
+    done
+}
 
-# Wait for /var/run/docker.sock
-for _ in $(seq 1 100); do
-    [ -S /var/run/docker.sock ] && break
-    sleep 0.05
-done
+start_containerd
+start_dockerd
 
 if [ -S /var/run/docker.sock ]; then
     log "dockerd ready (/var/run/docker.sock)"
@@ -211,14 +238,14 @@ else
     log "ERROR: dockerd did not create /var/run/docker.sock in time (see /var/log/dockerd.log)"
 fi
 
-# 12. Cold page-cache reclaimer (keeps host phys_footprint tight via virtio-balloon MODE_REPLACE)
+# 12. Cold page-cache & slab reclaimer (keeps host phys_footprint tight via virtio-balloon MODE_REPLACE)
 (
     while true; do
         sleep 30
-        CACHED_KB=$(awk '/^(Cached|Buffers):/ {s+=$2} END {print s+0}' /proc/meminfo)
-        # Reclaim cold page cache when >= 192 MiB cached so libkrun returns RAM to macOS
-        if [ "$CACHED_KB" -ge 196608 ]; then
-            echo 1 > /proc/sys/vm/drop_caches 2>/dev/null || true
+        RECLAIM_KB=$(awk '/^(Cached|Buffers|SReclaimable):/ {s+=$2} END {print s+0}' /proc/meminfo)
+        # Reclaim cold page cache + reclaimable dentry/inode slab when >= 256 MiB
+        if [ "$RECLAIM_KB" -ge 262144 ]; then
+            echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
             echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
         fi
     done
@@ -226,6 +253,9 @@ fi
 RECLAIM_PID=$!
 
 # 13. Install graceful shutdown trap BEFORE starting guest-ctl (guarantees zero start/stop race)
+#     Timings are tuned to always complete cleanly inside macOS launchd's 20s ExitTimeOut:
+#       dockerd <= 12s (Docker default container stop timeout is 10s),
+#       containerd <= 4s, nested/root umount + sync <= 2s (total <= 18s).
 SHUTTING_DOWN=0
 CTL_PID=""
 shutdown_vm() {
@@ -233,18 +263,66 @@ shutdown_vm() {
     SHUTTING_DOWN=1
     log "graceful shutdown requested..."
     kill "$RECLAIM_PID" "$SOCKD_PID" 2>/dev/null || true
-    if kill -0 "$DOCKERD_PID" 2>/dev/null; then
-        log "stopping dockerd (waiting up to 20s for containers)..."
+
+    if proc_alive "${DOCKERD_PID:-}"; then
+        log "stopping dockerd (waiting up to 12s for containers)..."
         kill -TERM "$DOCKERD_PID" 2>/dev/null || true
-        for _ in $(seq 1 200); do
-            kill -0 "$DOCKERD_PID" 2>/dev/null || break
+        for _ in $(seq 1 120); do
+            proc_alive "$DOCKERD_PID" || break
             sleep 0.1
         done
+        if proc_alive "$DOCKERD_PID"; then
+            log "WARNING: dockerd did not exit in 12s; sending SIGKILL"
+            kill -KILL "$DOCKERD_PID" 2>/dev/null || true
+            sleep 0.2
+        fi
+        wait "$DOCKERD_PID" 2>/dev/null || true
     fi
-    kill -TERM "$CONTAINERD_PID" $CTL_PID 2>/dev/null || true
-    sleep 0.2
+
+    if proc_alive "${CONTAINERD_PID:-}"; then
+        log "stopping containerd (waiting up to 4s)..."
+        kill -TERM "$CONTAINERD_PID" 2>/dev/null || true
+        for _ in $(seq 1 40); do
+            proc_alive "$CONTAINERD_PID" || break
+            sleep 0.1
+        done
+        if proc_alive "$CONTAINERD_PID"; then
+            log "WARNING: containerd did not exit in 4s; sending SIGKILL"
+            kill -KILL "$CONTAINERD_PID" 2>/dev/null || true
+            sleep 0.2
+        fi
+        wait "$CONTAINERD_PID" 2>/dev/null || true
+    fi
+
+    kill -TERM $CTL_PID 2>/dev/null || true
+
+    # Unmount any leftover nested mounts under /var/lib/docker/* (deepest first)
+    for m in $(awk '$2 ~ /^\/var\/lib\/docker\// {print $2}' /proc/mounts | sort -r); do
+        umount "$m" 2>/dev/null || true
+    done
+
     sync
-    umount /var/lib/docker 2>/dev/null || true
+
+    # Cleanly unmount /var/lib/docker so ext4 journal is closed cleanly; fall back to remount,ro if busy
+    UMOUNT_OK=0
+    for _ in $(seq 1 20); do
+        if ! grep -q ' /var/lib/docker ' /proc/mounts 2>/dev/null; then
+            UMOUNT_OK=1
+            break
+        fi
+        if umount /var/lib/docker 2>/dev/null; then
+            UMOUNT_OK=1
+            break
+        fi
+        sleep 0.1
+    done
+    if [ "$UMOUNT_OK" -eq 1 ]; then
+        log "unmounted /var/lib/docker cleanly"
+    else
+        log "WARNING: /var/lib/docker still busy; remounting read-only to flush ext4 journal"
+        mount -o remount,ro /var/lib/docker 2>/dev/null || true
+    fi
+
     umount /run/orb-dax 2>/dev/null || true
     sync
     log "poweroff"
@@ -264,8 +342,21 @@ while [ "$SHUTTING_DOWN" -eq 0 ]; do
     sleep 1 &
     wait $! 2>/dev/null || true
 
-    if [ "$SHUTTING_DOWN" -eq 0 ] && ! kill -0 "$SOCKD_PID" 2>/dev/null; then
+    if [ "$SHUTTING_DOWN" -eq 0 ] && ! proc_alive "${SOCKD_PID:-}"; then
+        wait "${SOCKD_PID:-}" 2>/dev/null || true
         log "orb-sockd exited unexpectedly; restarting..."
         start_orb_sockd
+    fi
+
+    if [ "$SHUTTING_DOWN" -eq 0 ] && ! proc_alive "${CONTAINERD_PID:-}"; then
+        wait "${CONTAINERD_PID:-}" 2>/dev/null || true
+        log "containerd exited unexpectedly; restarting..."
+        start_containerd
+    fi
+
+    if [ "$SHUTTING_DOWN" -eq 0 ] && ! proc_alive "${DOCKERD_PID:-}"; then
+        wait "${DOCKERD_PID:-}" 2>/dev/null || true
+        log "dockerd exited unexpectedly; restarting..."
+        start_dockerd
     fi
 done

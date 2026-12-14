@@ -1289,11 +1289,11 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
         pthread_join(sync_tid, NULL);
     }
 
-    /* Graceful shutdown sequence */
+    /* Graceful shutdown sequence (guest-init drains dockerd + containerd + umount <= 18s) */
     if (vm_pid > 0 && pid_alive(vm_pid)) {
         char resp[32] = {0};
         ctl_request(vsock_ctl, "STOP\n", resp, sizeof(resp), 1000, false);
-        for (int i = 0; i < 250; i++) {
+        for (int i = 0; i < 350; i++) {
             if (waitpid(vm_pid, NULL, WNOHANG) == vm_pid) {
                 vm_pid = -1;
                 break;
@@ -1456,14 +1456,14 @@ static int cmd_stop(const cfg_t *c) {
         return 0;
     }
     kill(sup, SIGTERM);
-    for (int i = 0; i < 300; i++) {
+    for (int i = 0; i < 400; i++) {
         if (!pid_alive(sup)) {
             printf("krundock stopped cleanly\n");
             return 0;
         }
         usleep(100000);
     }
-    fprintf(stderr, "krundock: supervisor pid=%d did not exit in 30s\n", (int)sup);
+    fprintf(stderr, "krundock: supervisor pid=%d did not exit in 40s\n", (int)sup);
     return 1;
 }
 
