@@ -101,8 +101,6 @@ jobs:
 
       - name: Locate or download libkrun v2 (macOS arm64)
         id: libkrun
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           for d in /opt/homebrew/opt/libkrun /opt/homebrew; do
             if [ -f "$d/lib/libkrun.2.dylib" ] && [ -f "$d/include/libkrun.h" ]; then
@@ -113,7 +111,8 @@ jobs:
           done
           rm -rf "$PWD/libkrun-sdk"
           mkdir -p "$PWD/libkrun-sdk"
-          gh release download --repo RedlanceMinecraft/libkrun --pattern 'libkrun-macos-arm64.tar.gz' -O "$PWD/libkrun-macos-arm64.tar.gz"
+          curl -fL --retry 3 -o "$PWD/libkrun-macos-arm64.tar.gz" \
+            "https://github.com/RedlanceMinecraft/libkrun/releases/latest/download/libkrun-macos-arm64.tar.gz"
           tar -xzf "$PWD/libkrun-macos-arm64.tar.gz" -C "$PWD/libkrun-sdk"
           ls -la "$PWD/libkrun-sdk/lib" "$PWD/libkrun-sdk/include"
           echo "lib=$PWD/libkrun-sdk/lib" >> "$GITHUB_OUTPUT"
