@@ -37,6 +37,26 @@ jobs:
             build-essential bc bison flex libssl-dev libelf-dev \
             zstd squashfs-tools musl-tools cpio curl python3 git file
 
+      - name: Resolve upstream Linux kernel version
+        id: kernel-ver
+        run: |
+          if [ -n "${{ inputs.kernel_version }}" ]; then
+            ver="${{ inputs.kernel_version }}"
+          else
+            ver=$(python3 - <<'PY'
+          import json, urllib.request
+          with urllib.request.urlopen("https://www.kernel.org/releases.json", timeout=30) as r:
+              data = json.load(r)
+          for rel in data["releases"]:
+              if rel.get("moniker") == "stable":
+                  print(rel["version"])
+                  break
+          PY
+            )
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Resolved upstream Linux kernel: $ver"
+
       - name: Restore cached Linux arm64 kernel (Image.zst)
         id: kernel-cache
         uses: actions/cache@v4
@@ -45,12 +65,12 @@ jobs:
             dist/vm/Image.zst
             dist/vm/kernel.version
             dist/vm/kernel.config
-          key: krundock-kernel-arm64-${{ inputs.kernel_version || '7.3-latest' }}-${{ hashFiles('kernel/build-kernel.sh') }}
+          key: krundock-kernel-arm64-${{ steps.kernel-ver.outputs.version }}-${{ hashFiles('kernel/build-kernel.sh') }}
 
       - name: Build minimal Linux arm64 kernel (Image.zst)
         if: steps.kernel-cache.outputs.cache-hit != 'true'
         env:
-          KERNEL_VERSION: ${{ inputs.kernel_version }}
+          KERNEL_VERSION: ${{ steps.kernel-ver.outputs.version }}
         run: |
           chmod +x kernel/build-kernel.sh rootfs/build-rootfs.sh rootfs/initramfs-init rootfs/guest-init
           ./kernel/build-kernel.sh "$PWD/dist/vm"
@@ -79,22 +99,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Locate or install libkrun
+      - name: Locate or download libkrun v2 (macOS arm64)
         id: libkrun
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          for d in /opt/homebrew/opt/libkrun/lib /opt/homebrew/lib; do
-            if [ -f "$d/libkrun.dylib" ] || [ -f "$d/libkrun.1.dylib" ]; then
-              echo "dir=$d" >> "$GITHUB_OUTPUT"
+          for d in /opt/homebrew/opt/libkrun /opt/homebrew; do
+            if [ -f "$d/lib/libkrun.2.dylib" ] && [ -f "$d/include/libkrun.h" ]; then
+              echo "lib=$d/lib" >> "$GITHUB_OUTPUT"
+              echo "inc=$d/include" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           done
-          brew install slp/krun/libkrun
-          echo "dir=/opt/homebrew/opt/libkrun/lib" >> "$GITHUB_OUTPUT"
+          rm -rf "$PWD/libkrun-sdk"
+          mkdir -p "$PWD/libkrun-sdk"
+          gh release download --repo RedlanceMinecraft/libkrun --pattern 'libkrun-macos-arm64.tar.gz' -O "$PWD/libkrun-macos-arm64.tar.gz"
+          tar -xzf "$PWD/libkrun-macos-arm64.tar.gz" -C "$PWD/libkrun-sdk"
+          ls -la "$PWD/libkrun-sdk/lib" "$PWD/libkrun-sdk/include"
+          echo "lib=$PWD/libkrun-sdk/lib" >> "$GITHUB_OUTPUT"
+          echo "inc=$PWD/libkrun-sdk/include" >> "$GITHUB_OUTPUT"
 
       - name: Build & sign krundock + bundle gvproxy
         run: |
-          make LIBKRUN_LIB="${{ steps.libkrun.outputs.dir }}"
-          ./krundock --help
+          make LIBKRUN_LIB="${{ steps.libkrun.outputs.lib }}" LIBKRUN_INC="${{ steps.libkrun.outputs.inc }}"
+          DYLD_LIBRARY_PATH="${{ steps.libkrun.outputs.lib }}" ./krundock --help
           otool -L ./krundock
           mkdir -p out-macos/bin out-macos/libexec out-macos/share/krundock
           cp krundock out-macos/bin/krundock
@@ -165,7 +193,7 @@ jobs:
 
           git clone -q --depth 1 git@github.com:RedlanceMinecraft/homebrew-tap.git tap
           if [ -f tap/Formula/krundock.rb ]; then
-            perl -pi -e "s|^  url \".*\"|  url \"$url\"|; s|^  version \".*\"|  version \"$ver\"|; s|^  sha256 \".*\"|  sha256 \"$sha\"|" tap/Formula/krundock.rb
+            perl -pi -e "s|^  url \".*\"|  url \"$url\"|; s|^  version \".*\"|  version \"$ver\"|; s|^  sha256 \".*\"|  sha256 \"$sha\"|; s|libkrun\.1\.dylib|libkrun.2.dylib|g" tap/Formula/krundock.rb
             if ! git -C tap diff --quiet; then
               git -C tap -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
                 commit -qam "krundock $ver"

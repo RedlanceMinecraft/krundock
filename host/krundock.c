@@ -12,10 +12,10 @@
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
 #endif
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <libkrun.h>
 #include <libproc.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
@@ -34,20 +34,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* ---- libkrun C ABI declarations ---- */
-#define KRUN_LOG_LEVEL_INFO 3
-#define KRUN_LOG_STYLE_AUTO 0
-#define KRUN_LOG_OPTION_NO_ENV 1
-#define KRUN_DISK_FORMAT_RAW 0
-#define KRUN_SYNC_RELAXED 1
-#define KRUN_SYNC_FULL 2
-#define KRUN_KERNEL_FORMAT_RAW 0
-#define KRUN_KERNEL_FORMAT_PE_GZ 2
-#define KRUN_FREE_PAGE_REPORTING_MODE_REPLACE 1
-#define KRUN_FS_SEMANTICS_LINUX_COMPLETE 0
-#define KRUN_FS_SEMANTICS_LINUX_SIMPLIFIED 1
-
-#define NET_FLAG_VFKIT (1U << 0)
+/* ---- virtio-net feature flags ---- */
 #define NET_FEATURE_CSUM (1U << 0)
 #define NET_FEATURE_GUEST_CSUM (1U << 1)
 #define NET_FEATURE_GUEST_TSO4 (1U << 7)
@@ -58,26 +45,7 @@
     (NET_FEATURE_CSUM | NET_FEATURE_GUEST_CSUM | NET_FEATURE_GUEST_TSO4 | \
      NET_FEATURE_GUEST_UFO | NET_FEATURE_HOST_TSO4 | NET_FEATURE_HOST_UFO)
 
-extern int32_t krun_init_log(int target_fd, uint32_t level, uint32_t style, uint32_t options);
-extern int32_t krun_create_ctx(void);
-extern int32_t krun_set_vm_config(uint32_t ctx_id, uint8_t num_vcpus, uint32_t ram_mib);
-extern int32_t krun_set_kernel(uint32_t ctx_id, const char *kernel_path, uint32_t kernel_format,
-                               const char *initramfs, const char *cmdline);
-extern int32_t krun_add_disk2(uint32_t ctx_id, const char *block_id, const char *disk_path,
-                              uint32_t disk_format, bool read_only);
-extern int32_t krun_add_disk3(uint32_t ctx_id, const char *block_id, const char *disk_path,
-                              uint32_t disk_format, bool read_only, bool direct_io,
-                              uint32_t sync_mode);
-extern int32_t krun_add_virtiofs3(uint32_t ctx_id, const char *c_tag, const char *c_path,
-                                  uint64_t shm_size, bool read_only);
-extern int32_t krun_add_virtiofs4(uint32_t ctx_id, const char *c_tag, const char *c_path,
-                                  uint64_t shm_size, bool read_only, uint32_t semantics);
-extern int32_t krun_add_vsock_port2(uint32_t ctx_id, uint32_t port, const char *c_filepath,
-                                    bool listen);
-extern int32_t krun_add_net_unixstream(uint32_t ctx_id, const char *c_path, int fd,
-                                       uint8_t *const c_mac, uint32_t features, uint32_t flags);
-extern int32_t krun_set_console_output(uint32_t ctx_id, const char *c_filepath);
-extern int32_t krun_start_enter(uint32_t ctx_id);
+#define GUEST_VSOCK_CID 3ULL
 
 #define MAX_PORTS 256
 #define MAX_MOUNTS 32
@@ -547,6 +515,28 @@ static bool ensure_sparse_disk(const char *path, int gib) {
     return true;
 }
 
+static bool krun_push_stderr(void *userdata, KrunStr s) {
+    (void)userdata;
+    if (s.data && s.len > 0) {
+        fwrite(s.data, 1, s.len, stderr);
+    }
+    return true;
+}
+
+static void log_krun_error(const char *what, KrunError err) {
+    static KrunPushStrVtable vt =
+        KRUN_VTABLE(KrunPushStrVtable, .drop = NULL, .push = krun_push_stderr);
+    KrunVtableHandle writer = KRUN_TEMP_OBJ(KRUN_PUSH_STR_TYPE_TAG, &vt, NULL);
+    fprintf(stderr, "krundock-vm: %s failed: ", what);
+    if (err) {
+        krun_error_message(err, &writer);
+        krun_error_destroy(err);
+    } else {
+        fputs("unknown error", stderr);
+    }
+    fputc('\n', stderr);
+}
+
 static int run_vm_process(const cfg_t *c, const char *kernel_path, const char *initrd_path,
                           const char *rootfs_path, const char *data_path,
                           const char *dax_dir, const char *vsock_mux, const char *vsock_ctl,
@@ -557,33 +547,136 @@ static int run_vm_process(const cfg_t *c, const char *kernel_path, const char *i
         return 1;
     }
 
-    if (krun_init_log(log_fd, KRUN_LOG_LEVEL_INFO, KRUN_LOG_STYLE_AUTO, KRUN_LOG_OPTION_NO_ENV) < 0) {
-        fprintf(stderr, "krundock-vm: krun_init_log failed\n");
+    KrunError kerr = NULL;
+    if (krun_init_log(log_fd, KRUN_LOG_LEVEL_INFO, KRUN_LOG_STYLE_AUTO,
+                      KRUN_LOG_OPTIONS_NO_ENV, &kerr) != KRUN_RESULT_SUCCESS) {
+        log_krun_error("krun_init_log", kerr);
         return 1;
     }
 
-    int32_t ctx_i = krun_create_ctx();
-    if (ctx_i < 0) {
-        fprintf(stderr, "krundock-vm: krun_create_ctx failed (%d)\n", ctx_i);
-        return 1;
-    }
-    uint32_t ctx = (uint32_t)ctx_i;
-
-    if (krun_set_vm_config(ctx, (uint8_t)c->cpus, (uint32_t)c->memory_mib) < 0) {
-        fprintf(stderr, "krundock-vm: krun_set_vm_config failed\n");
+    int console_fd = open(console_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (console_fd < 0) {
+        perror("krundock-vm: open console.log");
         return 1;
     }
 
-    /* Enable MODE_REPLACE balloon reclaim + Stage-1 PTE scrub (requires Redlance libkrun) */
-    typedef int32_t (*set_fpr_fn)(uint32_t, uint32_t);
-    set_fpr_fn set_fpr = (set_fpr_fn)dlsym(RTLD_DEFAULT, "krun_set_balloon_free_page_reporting_mode");
-    if (set_fpr) {
-        if (set_fpr(ctx, KRUN_FREE_PAGE_REPORTING_MODE_REPLACE) < 0) {
-            fprintf(stderr, "krundock-vm: WARNING: failed to set MODE_REPLACE free page reporting\n");
+    KrunMmioDeviceManager devices = krun_mmio_device_manager_new();
+
+    /* Console port 0 (/dev/hvc0) writing directly to console.log */
+    {
+        KrunConsoleBuilder cb = krun_console_device_builder();
+        KrunTermSize ts = {.cols = 80, .rows = 24};
+        if (krun_console_builder_add_inout_port(cb, KRUN_STR(""), -1, console_fd, &ts, &kerr) !=
+            KRUN_RESULT_SUCCESS) {
+            log_krun_error("krun_console_builder_add_inout_port", kerr);
+            krun_console_builder_destroy(cb);
+            return 1;
         }
-    } else {
-        fprintf(stderr,
-                "krundock-vm: WARNING: loaded libkrun lacks MODE_REPLACE / PTE scrub — RAM footprint will be higher!\n");
+        KrunConsoleDevice console = krun_console_builder_build(cb, &kerr);
+        if (!console) {
+            log_krun_error("krun_console_builder_build", kerr);
+            return 1;
+        }
+        krun_mmio_device_manager_add(devices, console);
+    }
+
+    /* Core devices: RNG and virtio-balloon with MODE_REPLACE reclaim */
+    {
+        KrunRngDevice rng = krun_rng_device_new(&kerr);
+        if (!rng) {
+            log_krun_error("krun_rng_device_new", kerr);
+            return 1;
+        }
+        krun_mmio_device_manager_add(devices, rng);
+
+        KrunBalloonDevice balloon = krun_balloon_device_new(&kerr);
+        if (!balloon) {
+            log_krun_error("krun_balloon_device_new", kerr);
+            return 1;
+        }
+        krun_balloon_device_set_free_page_reporting_mode(
+            balloon, KRUN_FREE_PAGE_REPORTING_MODE_REPLACE);
+        krun_mmio_device_manager_add(devices, balloon);
+    }
+
+    /* Read-only squashfs rootfs + crash-safe F_FULLFSYNC Docker data disk */
+    {
+        KrunBlockDevice rootfs_blk = krun_block_device_new(
+            KRUN_STR("rootfs"), KRUN_PATH(rootfs_path), KRUN_DISK_FORMAT_RAW, &kerr);
+        if (!rootfs_blk) {
+            log_krun_error("krun_block_device_new(rootfs)", kerr);
+            return 1;
+        }
+        krun_block_device_set_read_only(rootfs_blk, true);
+        krun_mmio_device_manager_add(devices, rootfs_blk);
+
+        KrunBlockDevice data_blk = krun_block_device_new(
+            KRUN_STR("data"), KRUN_PATH(data_path), KRUN_DISK_FORMAT_RAW, &kerr);
+        if (!data_blk) {
+            log_krun_error("krun_block_device_new(data)", kerr);
+            return 1;
+        }
+        krun_block_device_set_sync_mode(data_blk, KRUN_SYNC_MODE_FULL);
+        krun_mmio_device_manager_add(devices, data_blk);
+    }
+
+    /* virtio-fs DAX window (64 MiB) for zero-copy cross-VM orb-sockd */
+    {
+        KrunFsDevice dax_fs =
+            krun_fs_device_new(KRUN_STR("orb-dax"), KRUN_PATH(dax_dir), &kerr);
+        if (!dax_fs) {
+            log_krun_error("krun_fs_device_new(orb-dax)", kerr);
+            return 1;
+        }
+        krun_fs_device_set_dax_window_size(dax_fs, DAX_SHM_SIZE);
+        krun_mmio_device_manager_add(devices, dax_fs);
+    }
+
+    for (int i = 0; i < c->n_mounts; i++) {
+        char tag[16];
+        snprintf(tag, sizeof(tag), "m%d", i);
+        /*
+         * Use LinuxSimplified (fakeowner) semantics for macOS host directory mounts:
+         * reports caller's guest uid/gid (with attr_timeout=0), matching Docker Desktop
+         * so non-root containers (e.g. uid=988 Pelican, uid=1000 node) can read 0600
+         * and write 0755 host files owned by macOS uid=501.
+         */
+        KrunFsDevice mfs =
+            krun_fs_device_new(KRUN_STR(tag), KRUN_PATH(c->mounts[i].host_path), &kerr);
+        if (!mfs) {
+            log_krun_error("krun_fs_device_new(mount)", kerr);
+            return 1;
+        }
+        if (krun_fs_device_set_permission_semantics(
+                mfs, KRUN_PERMISSION_SEMANTICS_LINUX_SIMPLIFIED, &kerr) != KRUN_RESULT_SUCCESS) {
+            log_krun_error("krun_fs_device_set_permission_semantics", kerr);
+            krun_fs_device_destroy(mfs);
+            return 1;
+        }
+        krun_mmio_device_manager_add(devices, mfs);
+    }
+
+    /* vsock ports: 17440 = orb-sockd DAX doorbell, 17441 = guest-ctl */
+    {
+        KrunVsockDevice vsock = krun_vsock_device_new(GUEST_VSOCK_CID, 0, &kerr);
+        if (!vsock) {
+            log_krun_error("krun_vsock_device_new", kerr);
+            return 1;
+        }
+        krun_vsock_device_add_unix_port(vsock, VSOCK_MUX_PORT, KRUN_PATH(vsock_mux), true);
+        krun_vsock_device_add_unix_port(vsock, VSOCK_CTL_PORT, KRUN_PATH(vsock_ctl), true);
+        krun_mmio_device_manager_add(devices, vsock);
+    }
+
+    if (!c->no_net) {
+        uint8_t mac[6] = {0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee};
+        KrunNetDevice net = krun_net_device_new_unixstream_path(
+            KRUN_STR("net0"), KRUN_PATH(gv_vfkit), mac, COMPAT_NET_FEATURES, 0, &kerr);
+        if (!net) {
+            log_krun_error("krun_net_device_new_unixstream_path", kerr);
+            return 1;
+        }
+        krun_mmio_device_manager_add(devices, net);
     }
 
     /* Build kernel cmdline (guest orb-sockd uses wildcard tcp:* / udp:* exports) */
@@ -613,70 +706,35 @@ static int run_vm_process(const cfg_t *c, const char *kernel_path, const char *i
     if (klen > 3 && strcmp(kernel_path + klen - 3, ".gz") == 0) {
         kfmt = KRUN_KERNEL_FORMAT_PE_GZ;
     }
-    if (krun_set_kernel(ctx, kernel_path, kfmt, initrd_path, cmdline) < 0) {
-        fprintf(stderr, "krundock-vm: krun_set_kernel failed\n");
+    KrunPayload payload = krun_payload_load_external(
+        KRUN_PATH(kernel_path), kfmt, KRUN_PATH(initrd_path), KRUN_STR(cmdline), &kerr);
+    if (!payload) {
+        log_krun_error("krun_payload_load_external", kerr);
         return 1;
     }
 
-    if (krun_add_disk2(ctx, "rootfs", rootfs_path, KRUN_DISK_FORMAT_RAW, true) < 0) {
-        fprintf(stderr, "krundock-vm: krun_add_disk2(rootfs) failed\n");
+    KrunVmmBuilder builder = krun_vmm_builder_new();
+    if (krun_vmm_builder_vcpus(builder, (uint8_t)c->cpus, &kerr) != KRUN_RESULT_SUCCESS) {
+        log_krun_error("krun_vmm_builder_vcpus", kerr);
+        krun_vmm_builder_destroy(builder);
+        return 1;
+    }
+    if (krun_vmm_builder_ram_mib(builder, (uint32_t)c->memory_mib, &kerr) != KRUN_RESULT_SUCCESS) {
+        log_krun_error("krun_vmm_builder_ram_mib", kerr);
+        krun_vmm_builder_destroy(builder);
+        return 1;
+    }
+    krun_vmm_builder_payload(builder, payload);
+    krun_vmm_builder_devices(builder, devices);
+
+    KrunVmm vmm = krun_vmm_builder_build(builder, &kerr);
+    if (!vmm) {
+        log_krun_error("krun_vmm_builder_build", kerr);
         return 1;
     }
 
-    if (krun_add_disk3(ctx, "data", data_path, KRUN_DISK_FORMAT_RAW, false, false,
-                       KRUN_SYNC_FULL) < 0) {
-        fprintf(stderr, "krundock-vm: krun_add_disk3(data) failed\n");
-        return 1;
-    }
-
-    /* virtio-fs DAX window (64 MiB) for zero-copy cross-VM orb-sockd */
-    if (krun_add_virtiofs3(ctx, "orb-dax", dax_dir, DAX_SHM_SIZE, false) < 0) {
-        fprintf(stderr, "krundock-vm: krun_add_virtiofs3(orb-dax, 64M) failed\n");
-        return 1;
-    }
-
-    for (int i = 0; i < c->n_mounts; i++) {
-        char tag[16];
-        snprintf(tag, sizeof(tag), "m%d", i);
-        /*
-         * Use LinuxSimplified (fakeowner) semantics for macOS host directory mounts:
-         * reports caller's guest uid/gid (with attr_timeout=0), matching Docker Desktop
-         * so non-root containers (e.g. uid=988 Pelican, uid=1000 node) can read 0600
-         * and write 0755 host files owned by macOS uid=501.
-         */
-        if (krun_add_virtiofs4(ctx, tag, c->mounts[i].host_path, 0, false,
-                               KRUN_FS_SEMANTICS_LINUX_SIMPLIFIED) < 0) {
-            fprintf(stderr, "krundock-vm: krun_add_virtiofs4(%s -> %s) failed\n",
-                    tag, c->mounts[i].host_path);
-            return 1;
-        }
-    }
-
-    /* vsock ports: 17440 = orb-sockd DAX doorbell, 17441 = guest-ctl */
-    if (krun_add_vsock_port2(ctx, VSOCK_MUX_PORT, vsock_mux, true) < 0) {
-        fprintf(stderr, "krundock-vm: krun_add_vsock_port2(%d) failed\n", VSOCK_MUX_PORT);
-        return 1;
-    }
-    if (krun_add_vsock_port2(ctx, VSOCK_CTL_PORT, vsock_ctl, true) < 0) {
-        fprintf(stderr, "krundock-vm: krun_add_vsock_port2(%d) failed\n", VSOCK_CTL_PORT);
-        return 1;
-    }
-
-    if (!c->no_net) {
-        uint8_t mac[6] = {0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee};
-        if (krun_add_net_unixstream(ctx, gv_vfkit, -1, mac, COMPAT_NET_FEATURES, 0) < 0) {
-            fprintf(stderr, "krundock-vm: krun_add_net_unixstream failed\n");
-            return 1;
-        }
-    }
-
-    if (krun_set_console_output(ctx, console_log) < 0) {
-        fprintf(stderr, "krundock-vm: krun_set_console_output failed\n");
-        return 1;
-    }
-
-    if (krun_start_enter(ctx) < 0) {
-        fprintf(stderr, "krundock-vm: krun_start_enter failed\n");
+    if (krun_vmm_run_and_exit(vmm, &kerr) != KRUN_RESULT_SUCCESS) {
+        log_krun_error("krun_vmm_run_and_exit", kerr);
         return 1;
     }
     return 0;
