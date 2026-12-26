@@ -40,6 +40,7 @@
 #define KRUN_LOG_OPTION_NO_ENV 1
 #define KRUN_DISK_FORMAT_RAW 0
 #define KRUN_SYNC_RELAXED 1
+#define KRUN_SYNC_FULL 2
 #define KRUN_KERNEL_FORMAT_RAW 0
 #define KRUN_KERNEL_FORMAT_PE_GZ 2
 #define KRUN_FREE_PAGE_REPORTING_MODE_REPLACE 1
@@ -623,7 +624,7 @@ static int run_vm_process(const cfg_t *c, const char *kernel_path, const char *i
     }
 
     if (krun_add_disk3(ctx, "data", data_path, KRUN_DISK_FORMAT_RAW, false, false,
-                       KRUN_SYNC_RELAXED) < 0) {
+                       KRUN_SYNC_FULL) < 0) {
         fprintf(stderr, "krundock-vm: krun_add_disk3(data) failed\n");
         return 1;
     }
@@ -687,6 +688,7 @@ static pid_t spawn_gvproxy(const char *gvproxy_bin, const char *gv_ctl,
     unlink(gv_vfkit);
     pid_t pid = fork();
     if (pid == 0) {
+        setpgid(0, 0);
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             dup2(devnull, STDIN_FILENO);
@@ -706,6 +708,7 @@ static pid_t spawn_gvproxy(const char *gvproxy_bin, const char *gv_ctl,
               (char *)NULL);
         _exit(127);
     }
+    if (pid > 0) setpgid(pid, pid);
     return pid;
 }
 
@@ -717,6 +720,7 @@ static pid_t spawn_host_sockd(const cfg_t *c, const char *sockd_bin,
     unlink(sockd_ctl);
     pid_t pid = fork();
     if (pid == 0) {
+        setpgid(0, 0);
         int lfd = open(sockd_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (lfd >= 0) {
             dup2(lfd, STDOUT_FILENO);
@@ -766,6 +770,7 @@ static pid_t spawn_host_sockd(const cfg_t *c, const char *sockd_bin,
         execv(sockd_bin, argv);
         _exit(127);
     }
+    if (pid > 0) setpgid(pid, pid);
     return pid;
 }
 
@@ -1152,6 +1157,7 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
                 close(notify_fd);
             }
             kill(gv_pid, SIGTERM);
+            waitpid(gv_pid, NULL, 0);
             return 1;
         }
     }
@@ -1159,19 +1165,31 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
     /* Fork VM child BEFORE initializing Hypervisor.framework */
     pid_t vm_pid = fork();
     if (vm_pid == 0) {
+        /*
+         * Isolate VM child from launchd/terminal SIGTERM so the supervisor always
+         * drives graceful guest-ctl STOP (dockerd -> containerd -> umount /var/lib/docker)
+         * before the VM exits. Supervisor falls back to SIGKILL if shutdown stalls.
+         */
+        setpgid(0, 0);
+        signal(SIGTERM, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
         int rc = run_vm_process(c, kernel_path, initrd_path, rootfs_path, data_path,
                                 dax_dir, vsock_mux, vsock_ctl, gv_vfkit, console_log, krun_log);
         _exit(rc);
     }
     if (vm_pid < 0) {
-        if (gv_pid > 0) kill(gv_pid, SIGTERM);
+        if (gv_pid > 0) {
+            kill(gv_pid, SIGTERM);
+            waitpid(gv_pid, NULL, 0);
+        }
         return 1;
     }
+    setpgid(vm_pid, vm_pid);
     write_pidfile(vm_pidf, vm_pid);
 
     /* Wait for guest-ctl PONG (guest orb-sockd creates mux.shm on host connect) */
     bool ready = false;
-    for (int i = 0; i < 600; i++) {
+    for (int i = 0; i < 600 && !g_stop_requested; i++) {
         if (waitpid(vm_pid, NULL, WNOHANG) == vm_pid) {
             vm_pid = -1;
             break;
@@ -1193,8 +1211,14 @@ static int run_supervisor(const cfg_t *c, int notify_fd) {
             (void)_w;
             close(notify_fd);
         }
-        if (vm_pid > 0) kill(vm_pid, SIGTERM);
-        if (gv_pid > 0) kill(gv_pid, SIGTERM);
+        if (vm_pid > 0) {
+            kill(vm_pid, SIGKILL);
+            waitpid(vm_pid, NULL, 0);
+        }
+        if (gv_pid > 0) {
+            kill(gv_pid, SIGTERM);
+            waitpid(gv_pid, NULL, 0);
+        }
         return 1;
     }
 
